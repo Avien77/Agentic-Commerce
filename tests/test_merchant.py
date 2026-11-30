@@ -84,33 +84,70 @@ def test_price_check_facts(data, cfg):
         min_condition="LP",
     )  # fmt: skip
     f = price_check_facts(q, data, cfg)
-    assert f["found"] and f["market_for_condition"] == 34.0 and f["verdict"] == "on the high side"
+    assert (
+        f["found"] and f["market_for_condition"] == 24.8 and f["verdict"] == "on the high side"
+    )  # vintage LP 0.62
     assert price_check_facts(ParsedQuery(card_name="Lugia"), data, cfg)["found"] is False
 
 
-def test_flag_explanations_get_found_and_related_red_flags_apart(data, cfg):
-    from src.agents.merchant import FLAG_SYSTEM, evaluate_listing, explain_flags
+def test_flag_check_offers_keyword_hits_and_retrieved_entries(data, cfg):
+    """Each listing is offered its keyword matches first, then retrieved entries; only offered
+    ids the model says the listing shows count."""
+    from src.agents.merchant import CHECK_SYSTEM, FlagCheck, check_flags
+    from src.tools.risk import assess
 
-    class Recorder:
-        def json(self, *, tag, system, prompt, schema):
-            self.system, self.prompt = system, prompt
-            return schema(reasons=[])
+    flags = {f.id: f for f in data.red_flags}
+    trap = next(x for x in data.listings if x.label == "trap")
+    risk = assess(trap, data.prices, data.red_flags, cfg)
+    extra = next(i for i in flags if i not in risk.matched_flags)
 
-    class Index:  # retrieval returns a related entry the listing doesn't show
+    class Index:  # retrieval adds one entry the keywords didn't match
         def retrieve(self, text, keyword_ids):
-            return [f for f in data.red_flags if f.id in keyword_ids] + [
-                f for f in data.red_flags if f.id not in keyword_ids
-            ][:1]
+            return [flags[i] for i in keyword_ids] + [flags[extra]]
 
-    listing = next(x for x in data.listings if x.label == "trap")
-    _, risk = evaluate_listing(listing, data, cfg)
-    rec = Recorder()
-    explain_flags(rec, [(listing, risk)], Index())
-    item = json.loads(rec.prompt.split("<items>")[1].split("</items>")[0])[0]
-    assert {f["title"] for f in item["found_red_flags"]} == {
-        f.title for f in data.red_flags if f.id in risk.matched_flags
-    }
-    assert len(item["related_red_flags"]) == 1 and "never say" in FLAG_SYSTEM
+    class Model:
+        def json(self, *, tag, system, prompt, schema):
+            self.prompt = prompt
+            shows = [extra, "RF-99"]  # RF-99 wasn't offered, so it can't count
+            return schema(checks=[FlagCheck(listing_id=trap.listing_id, shows=shows,
+                                            reason="Looks off.")])  # fmt: skip
+
+    model = Model()
+    checks = check_flags(model, [(trap, risk)], Index(), flags)
+    item = json.loads(model.prompt.split("<items>")[1].split("</items>")[0])[0]
+    assert item["entries"] == risk.matched_flags + [extra]
+    assert item["keyword_hits"] == risk.matched_flags
+    assert checks[trap.listing_id].shows == [extra] and "not show a red flag" in CHECK_SYSTEM
+
+
+def test_reflection_can_overrule_a_keyword_hit_and_add_a_retrieved_flag(data, cfg):
+    """The confirmed flags decide r_text: a keyword hit the model doesn't confirm is dropped, and
+    a retrieved entry it confirms counts even without a keyword match."""
+    from src.agents.merchant import FlagCheck, make_evaluating_node
+
+    trap = next(x for x in data.listings if x.label == "trap")
+    clean = next(x for x in data.listings if x.label == "clean")
+    high = next(f for f in data.red_flags if f.severity == "high")
+
+    class Model:
+        provider = "gemini"
+
+        def json(self, *, tag, system, prompt, schema):
+            return schema(checks=[
+                FlagCheck(listing_id=trap.listing_id, shows=[]),
+                FlagCheck(listing_id=clean.listing_id, shows=[high.id], reason="Pay first."),
+            ])  # fmt: skip
+
+    class Index:
+        def retrieve(self, text, keyword_ids):
+            return [high]
+
+    node = make_evaluating_node(data, cfg, Model(), Index())
+    out = node({"candidate_listings": [trap, clean], "parsed_query": None})
+    by_id = {x.listing.listing_id: x for x in out["evaluated_listings"]}
+    assert by_id[clean.listing_id].risk_score >= cfg["thresholds"]["risk_reject"]
+    assert by_id[clean.listing_id].warning == "Pay first."
+    assert not any(s.startswith("red flag") for s in by_id[trap.listing_id].risk_reasons)
 
 
 def test_live_search_terms_use_set_names(cfg, tmp_path):

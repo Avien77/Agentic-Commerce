@@ -151,54 +151,75 @@ def _sentence(text: str) -> str:
     return (text[:1].upper() + text[1:]).rstrip(".") + "." if text else ""
 
 
-class FlagReason(BaseModel):
+class FlagCheck(BaseModel):
     listing_id: str
-    reason: str
+    shows: list[str] = []  # ids of the offered red-flag entries the listing itself shows
+    quote: str = ""  # the listing's own words that show them
+    reason: str = ""  # one plain sentence on what looks wrong, or "" if nothing does
 
 
-class FlagReasons(BaseModel):
-    reasons: list[FlagReason]
+class FlagChecks(BaseModel):
+    checks: list[FlagCheck]
 
 
-FLAG_SYSTEM = """You explain to a card buyer why a marketplace listing looks risky.
-For each listing, write one short, plain sentence based only on its signals and the red flags
-found in it ("found_red_flags"). "related_red_flags" are background on why such signals
-matter: never say the listing shows one of them unless it is also in found_red_flags. Do not
-include prices or other numbers. Do not accuse the seller of fraud; say what looks wrong and
-why it matters."""
+CHECK_SYSTEM = """You check marketplace listings for Pokémon cards against a buyer-safety guide.
+Each listing comes with its title, description, other signals and a few guide entries that
+might apply ("entries" lists them by id; "keyword_hits" are only hints from word matching).
+
+For each listing:
+- "shows": the ids of entries the listing itself clearly shows, in any wording. Judge what the
+  seller means, not single words. A negated word ("not a proxy"), a stock photo next to photos
+  of the actual card, urgency from a seller who still meets in a public place, or selling for a
+  family member while meeting in person does not show a red flag.
+- "quote": the listing's own words that show them ("" if none).
+- "reason": one short, plain sentence on what looks wrong and why it matters, based only on the
+  entries it shows and its signals; "" if nothing looks wrong. No prices or other numbers. Do
+  not accuse the seller of fraud.
+Return one check per listing."""
 
 
-def explain_flags(
-    llm: LLM, flagged: list[tuple[CardListing, RiskResult]], index: RedFlagIndex | None
-) -> dict[str, str]:
-    """One LLM call for all flagged listings: listing_id -> one-sentence reason."""
-    if not flagged:
+def check_flags(
+    llm: LLM,
+    listings: list[tuple[CardListing, RiskResult]],
+    index: RedFlagIndex | None,
+    flags: dict[str, RedFlag],
+) -> dict[str, FlagCheck] | None:
+    """The reflection step: one LLM call reads every candidate against the red-flag entries
+    retrieved for it (keyword matches first, then the closest entries by Chroma retrieval) and
+    says which ones it really shows, with the words that show them and a one-sentence warning.
+    None if the call fails (the keyword matches then stand)."""
+    if not listings:
         return {}
-    items = []
-    for listing, risk in flagged:
+    items, entries = [], {}
+    for listing, risk in listings:
         text = f"{listing.raw_title} {listing.raw_description}"
-        entries = index.retrieve(text, risk.matched_flags) if index else []
-        found = [e for e in entries if e.id in risk.matched_flags]
-        related = [e for e in entries if e.id not in risk.matched_flags]
+        offered = index.retrieve(text, risk.matched_flags) if index else [
+            flags[i] for i in risk.matched_flags if i in flags]  # fmt: skip
+        entries.update({e.id: {"title": e.title, "why": e.why} for e in offered})
         items.append({
             "listing_id": listing.listing_id,
             "title": listing.raw_title,
             "description": listing.raw_description,
-            "signals": risk.signals,
-            "found_red_flags": [{"title": e.title, "why": e.why} for e in found],
-            "related_red_flags": [{"title": e.title, "why": e.why} for e in related],
+            "signals": [s for s in risk.signals if not s.startswith("red flag:")],
+            "entries": [e.id for e in offered],
+            "keyword_hits": risk.matched_flags,
         })  # fmt: skip
-    prompt = "Listings to explain (JSON):\n<items>\n" + json.dumps(items, indent=1) + "\n</items>"
+    prompt = (
+        "Guide entries (JSON):\n<entries>\n" + json.dumps(entries, indent=1) + "\n</entries>\n"
+        "Listings to check (JSON):\n<items>\n" + json.dumps(items, indent=1) + "\n</items>"
+    )
     try:
-        out = llm.json(tag="flag_reasons", system=FLAG_SYSTEM, prompt=prompt, schema=FlagReasons)
-        by_id = {r.listing_id: r.reason for r in out.reasons}
+        out = llm.json(tag="flag_check", system=CHECK_SYSTEM, prompt=prompt, schema=FlagChecks)
     except LLMError as e:
-        print(f"[merchant] flag explanations failed, using the raw signals ({e})")
-        by_id = {}
-    return {
-        listing.listing_id: by_id.get(listing.listing_id) or _sentence("; ".join(risk.signals[:2]))
-        for listing, risk in flagged
-    }
+        print(f"[merchant] the red-flag check failed, using the keyword matches ({e})")
+        return None
+    offered_ids = {it["listing_id"]: set(it["entries"]) for it in items}
+    checks = {}
+    for c in out.checks:
+        if c.listing_id in offered_ids:  # only entries it was offered count
+            shows = [i for i in dict.fromkeys(c.shows) if i in offered_ids[c.listing_id]]
+            checks[c.listing_id] = c.model_copy(update={"shows": shows})
+    return checks
 
 
 def price_check_facts(q: ParsedQuery, data: MarketData, config: dict[str, Any]) -> dict[str, Any]:
@@ -215,7 +236,9 @@ def price_check_facts(q: ParsedQuery, data: MarketData, config: dict[str, Any]) 
         "condition": cond,
         "condition_assumed": q.min_condition is None,
         "market_price": market,
-        "market_for_condition": condition_adjusted(market, cond, config),
+        "market_for_condition": condition_adjusted(
+            market, cond, config, entry.get("set_name") or q.set_code
+        ),
         "sample_prices": data.source == "samples",
     }
     if q.asked_price is not None:
@@ -396,27 +419,32 @@ def make_evaluating_node(
     pool = data or load_data(cfg)
     model = llm or make_llm(cfg)
     rag = index or (RedFlagIndex(pool.red_flags, cfg) if model.provider != "offline" else None)
+    flags = {f.id: f for f in pool.red_flags}
 
     def evaluating_node(state: AgentState) -> dict[str, Any]:
         t0 = time.perf_counter()
         q = state.get("parsed_query") or ParsedQuery()
-        evaluated: list[EvaluatedListing] = []
-        flagged: list[tuple[CardListing, RiskResult]] = []
-        for listing in state.get("candidate_listings", []):
-            if not reflect:
-                evaluated.append(EvaluatedListing(listing=listing))
-                continue
-            item, risk = evaluate_listing(listing, pool, cfg)
-            evaluated.append(item)
-            if risk.decision != "ok":
-                flagged.append((listing, risk))
-
-        reasons = explain_flags(model, flagged, rag)
-        evaluated = [
-            x.model_copy(update={"warning": reasons[x.listing.listing_id]})
-            if x.listing.listing_id in reasons else x
-            for x in evaluated
-        ]  # fmt: skip
+        candidates = state.get("candidate_listings", [])
+        if not reflect:
+            evaluated = [EvaluatedListing(listing=x) for x in candidates]
+        else:
+            first = [(x, assess(x, pool.prices, pool.red_flags, cfg)) for x in candidates]
+            checks = check_flags(model, first, rag, flags)
+            evaluated = []
+            for listing, risk in first:
+                check = (checks or {}).get(listing.listing_id)
+                if check is not None:  # the confirmed red flags replace the keyword matches
+                    confirmed = [flags[i] for i in check.shows]
+                    risk = assess(listing, pool.prices, pool.red_flags, cfg, confirmed)
+                warning = None
+                if risk.decision != "ok":
+                    warning = (check.reason if check and check.reason else None) or _sentence(
+                        "; ".join(risk.signals[:2])
+                    )
+                evaluated.append(EvaluatedListing(
+                    listing=listing, market_price=risk.market, risk_score=risk.risk,
+                    risk_reasons=risk.signals, warning=warning,
+                ))  # fmt: skip
 
         timings = dict(state.get("stage_timings", {}))
         timings["EVALUATING"] = round(time.perf_counter() - t0, 4)
@@ -431,11 +459,16 @@ def make_evaluating_node(
     return evaluating_node
 
 
-@offline_handler("flag_reasons")
-def offline_flag_reasons(_system: str, prompt: str) -> dict:
-    """Rule-based stand-in for the flag-explanation call (offline mode)."""
-    reasons = []
+@offline_handler("flag_check")
+def offline_flag_check(_system: str, prompt: str) -> dict:
+    """Rule-based stand-in for the red-flag check (offline mode): the keyword matches stand and
+    the reason is the listing's first signals."""
+    entries = json.loads(between(prompt, "entries"))
+    checks = []
     for it in json.loads(between(prompt, "items")):
-        sig = "; ".join(it.get("signals", [])[:2]) or "this listing has warning signs"
-        reasons.append({"listing_id": it["listing_id"], "reason": sig[0].upper() + sig[1:] + "."})
-    return {"reasons": reasons}
+        parts = [entries[i]["title"].lower() for i in it["keyword_hits"] if i in entries]
+        sig = "; ".join((parts + it.get("signals", []))[:2])
+        reason = sig[0].upper() + sig[1:] + "." if sig else ""
+        checks.append({"listing_id": it["listing_id"], "shows": it["keyword_hits"],
+                       "reason": reason})  # fmt: skip
+    return {"checks": checks}

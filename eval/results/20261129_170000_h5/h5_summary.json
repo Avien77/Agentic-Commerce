@@ -1,0 +1,30 @@
+{
+ "filler": {
+  "turns": 5,
+  "turns_with_filler": 4,
+  "to_transcript_s": 0.55,
+  "to_filler_s": 1.31,
+  "to_answer_s": 5.32,
+  "to_answer_s_all_turns": 4.75,
+  "filler_before_answer_s": 3.95,
+  "graph_s": 3.44,
+  "tts_first_sentence_s": 0.52,
+  "models": [
+   "openai/gpt-oss-120b"
+  ]
+ },
+ "no_filler": {
+  "turns": 5,
+  "turns_with_filler": 0,
+  "to_transcript_s": 0.63,
+  "to_filler_s": null,
+  "to_answer_s": null,
+  "to_answer_s_all_turns": 4.84,
+  "filler_before_answer_s": null,
+  "graph_s": 3.69,
+  "tts_first_sentence_s": 0.53,
+  "models": [
+   "openai/gpt-oss-120b"
+  ]
+ }
+}

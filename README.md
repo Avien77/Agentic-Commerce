@@ -37,6 +37,7 @@ out of date with its notebook. Full details: [`BUILD_LOG.md`](BUILD_LOG.md).
 ```bash
 uv sync                      # Python 3.14 + all dependencies, incl. Jupyter kernel
 cp .env.example .env         # then fill in GEMINI_API_KEY, GROQ_API_KEY, APIFY_API_TOKEN
+                             # (optional: OPENROUTER_API_KEY, for DeepSeek and Gemini on one balance)
 uv run pytest                # everything offline: no keys, no network
 ```
 

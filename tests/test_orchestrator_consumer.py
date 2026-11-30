@@ -115,3 +115,26 @@ def test_end_to_end_graph_with_memory_and_ranking(tmp_path: Path):
     saved = mem.get_profile("pablo_test")
     assert saved["budget"] == 60.0
     assert saved["persona"] == "serious_collector"
+
+
+def test_intent_guards_for_art_words_and_price_questions():
+    """Seen with gpt-oss-20b on dev queries C10 and C25: "alt art" inside the card name, and
+    a clarify answer ("About $100") read as a price question."""
+    from src.agents.consumer import IntentExtraction, card_name_only, tidy_intent
+
+    assert card_name_only("Lugia V alt art") == "Lugia V"
+    assert card_name_only("Umbreon VMAX Alternate Art") == "Umbreon VMAX"
+    assert card_name_only("Pikachu ex SIR") == "Pikachu ex"
+    assert card_name_only("Charizard holo") == "Charizard"
+    assert card_name_only("Sirfetch'd V") == "Sirfetch'd V"  # "sir" only as a whole word
+    misread = IntentExtraction(card_name="Lugia V alt art", budget=100, is_consultative=True,
+                               asked_price=100)  # fmt: skip
+    fixed = tidy_intent(misread, "Lugia V alt art from Silver Tempest")
+    assert (fixed.card_name, fixed.is_consultative, fixed.asked_price, fixed.budget) == (
+        "Lugia V",
+        False,
+        None,
+        100,
+    )
+    asked = IntentExtraction(card_name="Mewtwo", is_consultative=True, asked_price=40)
+    assert tidy_intent(asked, "Is $40 too cheap for a near mint Base Set Mewtwo?") == asked

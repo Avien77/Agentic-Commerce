@@ -19,7 +19,7 @@ from urllib.parse import quote_plus
 
 import httpx
 from diskcache import Cache
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from rapidfuzz import fuzz, process
 
 from src.config import env, repo_path
@@ -253,6 +253,22 @@ class ExtractedCard(BaseModel):
     shipping: float | None = Field(default=None, ge=0.0)
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
 
+    @field_validator("variant", mode="before")
+    @classmethod
+    def _variant_word(cls, v: Any) -> Any:
+        """Models sometimes answer with a rarity ("SIR", "alt art") or "reverse holo" instead of
+        one of the allowed values: map those, so one stray word doesn't fail the whole batch."""
+        if v is None or v in ("normal", "holo", "reverse", "1st edition", "unknown"):
+            return v
+        w = str(v).strip().lower()
+        if "reverse" in w:
+            return "reverse"
+        if "1st" in w or "first edition" in w:
+            return "1st edition"
+        if re.search(r"holo|foil|sir|illustration|alt|full art|secret|gold|rainbow|ultra", w):
+            return "holo"
+        return "normal" if w in ("non-holo", "non holo", "regular", "common") else "unknown"
+
 
 class ExtractionBatch(BaseModel):
     cards: list[ExtractedCard]
@@ -264,7 +280,10 @@ For every listing return:
 - set_name: the set, from the text or implied by the number (4/102 -> "Base Set",
   199/165 -> "151", 44/185 -> "Vivid Voltage"). Null if you can't tell.
 - number: the number before the slash, without leading zeros ("044/185" -> "44").
-- variant: normal, holo, reverse or 1st edition, if stated.
+- variant: exactly one of normal, holo, reverse, 1st edition (or null if not stated); never a
+  rarity word. Ultra rares are always holofoil, so they are holo unless the listing says
+  reverse: ex, GX, V, VMAX, VSTAR, full art, alt art, illustration rare, special illustration
+  rare (SIR), secret and gold rares.
 - condition: NM, LP, MP, HP, DMG, or unknown. "Mint"/"pack fresh" -> NM, "light wear" -> LP,
   "well loved"/"heavily played" -> HP, creases, bends or water damage -> DMG. Only if the title
   and description say nothing about condition, use facebook_condition (the seller's generic
@@ -281,7 +300,8 @@ Return one entry per listing, with the same listing_id."""
 class IdentifiedCache:
     """Cards the LLM has already identified, keyed by model and listing text, so a listing seen
     in an earlier search (or an earlier ingest) isn't sent to the LLM again. On disk at
-    `ingest.identified_cache`; None turns it off. Changed text means a new key."""
+    `ingest.identified_cache`; None turns it off. Changed text or a changed prompt means a
+    new key."""
 
     def __init__(self, config: dict[str, Any]):
         path = config["ingest"].get("identified_cache")
@@ -289,7 +309,8 @@ class IdentifiedCache:
 
     @staticmethod
     def key(model: str, row: dict) -> str:
-        blob = json.dumps([model, row["raw_title"], row["raw_description"],
+        # the prompt is part of the key: a changed prompt identifies every listing again
+        blob = json.dumps([model, EXTRACT_SYSTEM, row["raw_title"], row["raw_description"],
                            row.get("condition_label", "")], ensure_ascii=False)  # fmt: skip
         return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -874,6 +895,9 @@ def offline_extract(_system: str, prompt: str) -> dict:
         graded = re.search(r"\b(psa|bgs|cgc)\s*(\d+(?:\.\d)?)", low)
         variant = next((v for k, v in (("reverse", "reverse"), ("1st edition", "1st edition"),
                                        ("holo", "holo")) if k in low), None)  # fmt: skip
+        ultra = r"\b(ex|gx|vmax|vstar|v|sir|full art|alt art|illustration rare)\b"
+        if variant is None and re.search(ultra, low):  # ultra rares are always holofoil
+            variant = "holo"
         set_name = DENOMINATOR_SET.get(num.group(2)) if num else None
         cards.append({
             "listing_id": it["listing_id"],

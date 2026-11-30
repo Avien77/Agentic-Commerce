@@ -70,7 +70,7 @@ def score_parts(
     # Deal: the total against the market price for its condition. Without a market price,
     # against the budget (as the plan formula does); without either, neutral.
     if item.market_price:
-        fair = condition_adjusted(item.market_price, x.condition, config)
+        fair = condition_adjusted(item.market_price, x.condition, config, x.set_code)
         ratio = total / fair if fair else 1.0
         best, worst = s["deal_best_ratio"], s["deal_worst_ratio"]
         if ratio < config["thresholds"]["price_risk_med_ratio"]:

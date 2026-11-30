@@ -69,7 +69,7 @@ def test_a_clarifying_question_comes_before_the_read_back(chat):
 
 def test_price_checks_are_answered_without_a_read_back(chat):
     reply, state = chat.send("Is $45 fair for a lightly played base set Mewtwo?")
-    assert state["current_state"] == "DONE" and "$34.00" in reply
+    assert state["current_state"] == "DONE" and "$24.80" in reply  # vintage LP curve
 
 
 def test_without_the_dialogue_the_graph_runs_as_before(cfg, llm, data, memory):
@@ -113,3 +113,15 @@ def test_the_sample_data_note_is_given_once_per_conversation(cfg, llm, data, mem
     assert note in build_facts({**first, "sample_note_said": False}, cfg, sample_data=True)["notes"]
     assert second["sample_note_said"] is True
     assert note not in build_facts(second, cfg, sample_data=True)["notes"]
+
+
+def test_a_finished_chat_is_summarized_and_saved(chat, tmp_path):
+    assert chat.save_summary(tmp_path) is None  # nothing said yet
+    chat.opening()
+    chat.send("Base Set Charizard under $400")
+    chat.send("yes")
+    path = chat.save_summary(tmp_path)
+    text = path.read_text()
+    assert path.name.endswith("_dialogue-test.md")
+    assert "The buyer said: Base Set Charizard under $400; yes." in text  # offline summary
+    assert "**You:** Base Set Charizard under $400" in text and "**Assistant:** Hi!" in text

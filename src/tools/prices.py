@@ -2,6 +2,7 @@
 # then run its last cell (or `uv run python -m src.nbexport`).
 """Market-price lookups against the cached TCGdex prices (Section 4, step 4)."""
 
+import re
 from typing import Any
 
 from rapidfuzz import fuzz
@@ -41,9 +42,29 @@ def market_price(prices: dict[str, dict], listing: CardListing) -> float | None:
     return pick_variant_price(entry.get("variants", {}), listing.variant)
 
 
-def condition_adjusted(market: float, condition: str, config: dict[str, Any]) -> float:
-    """Market price scaled for condition (NM 1.0, LP 0.85, ... from config.yaml)."""
+def is_vintage(set_ref: str | None, config: dict[str, Any]) -> bool:
+    """A Wizards-era set (1999-2003), by TCGdex id ("base1", "neo2") or by name ("Fossil"),
+    when `vintage.condition_multipliers` is on. "Silver Tempest" is not: names match exactly."""
+    v = config.get("vintage") or {}
+    if not set_ref or not v.get("condition_multipliers"):
+        return False
+    ref = set_ref.strip().casefold()
+    if ref in {n.casefold() for n in [*v.get("set_names", []), *v.get("set_ids", [])]}:
+        return True
+    return bool(re.fullmatch(r"[a-z]+\d+[a-z]?", ref)) and ref.startswith(
+        tuple(v.get("set_id_prefixes", []))
+    )
+
+
+def condition_adjusted(
+    market: float, condition: str, config: dict[str, Any], set_ref: str | None = None
+) -> float:
+    """Market price scaled for condition (NM 1.0, LP 0.85, ... from config.yaml). Wizards-era
+    cards (`set_ref`, see is_vintage) use `vintage.condition_multipliers`: played vintage
+    copies sell for far less of the near-mint price than modern ones."""
     mult = config["condition_price_multipliers"]
+    if is_vintage(set_ref, config):
+        mult = config["vintage"]["condition_multipliers"]
     return round(market * float(mult.get(condition, mult["unknown"])), 2)
 
 

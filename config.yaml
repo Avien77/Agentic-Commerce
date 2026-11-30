@@ -7,6 +7,7 @@ models:
   small: "openai/gpt-oss-20b"          # Groq; Ablation 5
   frontier: "gemini-3.1-pro-preview"   # Paid; Ablation 6 (single pass)
   judge: "openai/gpt-oss-120b"         # Groq; LLM-as-judge
+  deepseek: "openrouter:deepseek/deepseek-v4.1-flash-1017"   # OpenRouter; the main-model comparison
   offline: "rules"                     # No API calls: rule-based stand-ins, for tests and demos
   stt: "whisper-large-v3-turbo"        # Groq STT
   stt_fallback: "gemini-3.5-flash-lite"   # Gemini transcribes the audio when Groq fails (the plan's
@@ -17,12 +18,24 @@ models:
 llm:
   active: primary          # key under `models:` the agents use. Env AGENTIC_LLM overrides it.
   fallback: primary_free_tier   # used when the active model's quota runs out (429 after retries)
+  via: direct              # direct | openrouter: openrouter sends the Gemini models through OpenRouter
+                           # (one key and balance for every model). Env AGENTIC_VIA overrides it.
+                           # Groq models stay on Groq either way.
   max_retries: 3           # retries on rate limits, with exponential backoff
   cache_dir: .cache/llm    # every response is cached on disk, so re-runs are free
   thinking_level: low      # low | medium | high (gemini-3.8-flash rejects minimal): Gemini thinking
                            # level / gpt-oss reasoning effort. Thinking tokens are billed as output;
                            # measured on 3.8 Flash: low = 4.4 s and 60 output tokens per intent call,
                            # model default = 8.7 s and 390 tokens, same answers.
+
+openrouter:                # models named "openrouter:<model id>" (and Gemini with llm.via: openrouter)
+  provider:                # OpenRouter provider routing, sent with every request
+    require_parameters: true   # only hosts that honour every parameter, the JSON schema above all
+  pin:                     # one host per model, no switching: same weights and precision on every call
+    deepseek/deepseek-v4.1-flash-1017: {order: [deepseek], allow_fallbacks: false}   # DeepSeek's own host
+    google/gemini-3.8-flash: {order: [google-ai-studio], allow_fallbacks: false}
+    google/gemini-3.5-flash-lite: {order: [google-ai-studio], allow_fallbacks: false}
+    google/gemini-3.1-pro-preview: {order: [google-ai-studio], allow_fallbacks: false}
 
 pricing:
   default_shipping_estimate: 5.00      # Used when shipping is unknown and not in-person
@@ -47,6 +60,20 @@ condition_price_multipliers:
   HP: 0.50
   DMG: 0.30
   unknown: 0.85
+
+vintage:                     # Wizards-era cards (1999-2003): played copies sell for far less of the NM price
+  condition_multipliers:     # NM market x this. Real listings only: the synthetic benchmark keeps the
+    NM: 1.00                 # curve above for every card (benchmark.world_config). Measured 2026-11:
+    LP: 0.62                 # Base Set Charizard LP 0.52 MP 0.36 HP 0.27 DMG 0.20 (Double Holo),
+    MP: 0.45                 # Base Set 2 Charizard LP 0.68 MP 0.47 HP 0.39 DMG 0.28 (Double Holo),
+    HP: 0.34                 # Base Set Charizard on TCGplayer LP 0.72 MP 0.54 HP 0.40 (pokecyc.com).
+    DMG: 0.24                # null turns the vintage curve off.
+    unknown: 0.62
+  set_id_prefixes: [base, gym, neo, ecard]   # TCGdex ids: base1-base6, gym1-2, neo1-4, ecard1-3
+  set_ids: [basep, lc, si1]
+  set_names: [Base Set, Base Set 2, Jungle, Fossil, Team Rocket, Gym Heroes, Gym Challenge,
+              Neo Genesis, Neo Discovery, Neo Revelation, Neo Destiny, Legendary Collection,
+              Expedition, Aquapolis, Skyridge, Southern Islands, Wizards Black Star Promos]
 
 condition_utility_scores:
   NM: 1.0
@@ -164,7 +191,8 @@ merchant:
   live_listings: data/live_listings.json   # anonymized live results, reused next time
 
 rag:
-  enabled: true              # Chroma retrieval over red flags for the flag explanations
+  enabled: true              # Chroma retrieval over the red flags: the closest entries are offered to
+                             # the Merchant's red-flag check (reflection) next to the keyword matches
   persist_dir: .cache/chroma
   top_k: 3
 
@@ -179,6 +207,8 @@ dialogue:                    # how a conversation goes (ChatSession, notebook 07
   confirm: true              # read the request back and wait for a yes before searching
   max_confirm_rounds: 2      # a correction gets one more read-back; after that it searches
   ask_correction: "No problem. What should I change?"
+  save_summary: true         # when a chat ends (quit, Ctrl+C), save a short summary and the chat
+  summary_dir: chats         # one Markdown file per chat; gitignored (the buyer's own requests)
 
 voice:                       # push-to-talk voice chat: notebook 09, `python -m src --voice`
   sample_rate: 16000         # Hz, mono: what Whisper expects
@@ -187,6 +217,9 @@ voice:                       # push-to-talk voice chat: notebook 09, `python -m 
                    Umbreon, Gengar, Lugia, Rayquaza, Base Set, "151", holo, ex, near mint,
                    lightly played]   # spelled for Whisper; the listing pool's names are added
   stt_prompt_chars: 600      # Whisper reads at most 224 tokens of prompt
+  stt_corrections:           # phrases Whisper still mishears with the vocabulary, fixed in every transcript
+    "new x": Mew ex          # heard in all 4 test voices on 2026-11-26
+    "mew x": Mew ex
   tts_voice: en-US-AvaNeural # any name from `uv run edge-tts --list-voices`
   tts_rate: "+0%"            # speaking speed, e.g. "+10%"
   min_seconds: 0.4           # shorter recordings are ignored (Enter pressed twice by mistake)
@@ -229,7 +262,7 @@ evaluation:                  # the benchmark and the ablation runner (notebook 0
     frontier_single: {agents: single, model: frontier, plan_ablation: 6, description: "the single pass on the frontier model (paid)"}
     small_model:     {model: small, plan_ablation: 5, description: "the four agents on the small Groq model"}
     no_reflection:   {reflect: false, plan_ablation: 3, description: "no price or scam checks before ranking"}
-    no_rag:          {rag: false, description: "red-flag explanations from keywords only, no retrieval"}
+    no_rag:          {rag: false, description: "the red-flag check sees keyword matches only, no retrieval"}
     no_clarify:      {clarify: false, description: "never asks a clarifying question"}
     no_number_check: {number_check: false, description: "the reply's amounts and names aren't checked"}
     template_reply:  {reply: template, description: "fixed-wording replies, no LLM for the reply"}
@@ -240,6 +273,12 @@ evaluation:                  # the benchmark and the ablation runner (notebook 0
     gemini-3.1-pro-preview: [2.00, 12.00] # up to 200k tokens of context
     openai/gpt-oss-20b: [0.075, 0.30]     # Groq
     openai/gpt-oss-120b: [0.15, 0.60]     # Groq (the judge)
+    # OpenRouter, checked 2026-11-29 on the pinned hosts. A run records the cost OpenRouter reports
+    # per call instead; buying credit adds 5.5% (at least $0.80) on top.
+    "openrouter:google/gemini-3.8-flash": [0.75, 3.75]
+    "openrouter:google/gemini-3.5-flash-lite": [0.30, 2.50]
+    "openrouter:google/gemini-3.1-pro-preview": [2.00, 12.00]
+    "openrouter:deepseek/deepseek-v4.1-flash-1017": [0.15, 0.60]
   stt_price_per_hour: 0.04   # Groq whisper-large-v3-turbo, per hour of audio
   voices:                    # Edge-TTS voices that speak the requests in the speech-to-text test
     - en-US-AvaNeural        # the voice chat's own voice

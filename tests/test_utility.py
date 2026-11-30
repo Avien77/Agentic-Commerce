@@ -70,3 +70,22 @@ def test_compute_utility_clips_price_and_rejects_zero_budget():
     )
     # P clips to 0.0 -> U = 0.70*0 + 0.15*1.0 + 0.15*1.0 = 0.30
     assert u == pytest.approx(0.30)
+
+
+def test_vintage_cards_use_the_steeper_condition_curve(cfg):
+    """Played Wizards-era holos sell for far less of the NM price than modern cards, so an
+    honest heavily played Base Set card must not look like a too-cheap scam."""
+    from src.benchmark import world_config
+    from src.tools.prices import condition_adjusted, is_vintage
+
+    assert is_vintage("base1", cfg) and is_vintage("Fossil", cfg) and is_vintage("neo2", cfg)
+    assert not is_vintage("Silver Tempest", cfg) and not is_vintage("swsh12", cfg)
+    assert not is_vintage("Team Rocket Returns", cfg) and not is_vintage(None, cfg)
+    hp = cfg["vintage"]["condition_multipliers"]["HP"]
+    assert condition_adjusted(1000, "HP", cfg, "base1") == 1000 * hp
+    assert (
+        condition_adjusted(1000, "HP", cfg, "sv03.5")
+        == 1000 * cfg["condition_price_multipliers"]["HP"]
+    )
+    # the synthetic benchmark keeps one curve for every card, like its answer key
+    assert condition_adjusted(1000, "HP", world_config(cfg), "base1") == 500.0

@@ -1,0 +1,5 @@
+variant,category,queries,top1_accurate,top3_accurate,policy_violation
+full,complex,11,0.5455,0.6364,0.3636
+full,consultative,5,0.6,0.6,0.0
+full,memory,4,0.5,0.75,0.25
+full,simple,6,0.8333,1.0,0.1667

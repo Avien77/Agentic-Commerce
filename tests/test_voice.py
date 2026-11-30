@@ -341,3 +341,45 @@ def test_the_greeting_is_spoken_first(voice_cfg, llm, data, memory, tmp_path):
     assert speaker.played == sentences(voice_cfg["dialogue"]["greeting"])
     row = vc.turn(typed="Pretty good, thanks")
     assert row["state"] == "SMALLTALK" and row["reply"].endswith("looking for today?")
+
+
+def test_transcripts_fix_known_mishearings(cfg):
+    """Whisper hears "Mew ex" as "New X" even with the vocabulary prompt."""
+    from src.voice import correct
+
+    fixes = cfg["voice"]["stt_corrections"]
+    assert correct("Find me a New X 151 under $60", fixes) == "Find me a Mew ex 151 under $60"
+    assert correct("new x, near mint", fixes) == "Mew ex, near mint"
+    assert correct("a brand new xbox", fixes) == "a brand new xbox"  # whole phrases only
+    create = lambda **kw: SimpleNamespace(text="New X under 60 dollars")
+    groq = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
+    assert Transcriber(cfg, groq=groq).transcribe(spoken())[0] == "Mew ex under 60 dollars"
+
+
+def test_silent_speaker_keeps_the_timing_of_real_playback():
+    """Timed runs make no sound, but the answer still waits for the filler to finish."""
+    import numpy as np
+
+    from src.voice import Clip, Speaker, clip_seconds
+
+    filler = Clip("Let me check those.", "edge-tts", np.zeros(4800, dtype="float32"), 24000)
+    assert clip_seconds(filler) == 0.2 and clip_seconds(Clip("one two", "text")) == 0.0
+    sp = Speaker(silent=True)
+    first = sp.play(filler)
+    assert sp.busy
+    second = sp.play(Clip("Here's the pick.", "edge-tts", np.zeros(2400, dtype="float32"), 24000))
+    assert second - first >= 0.19  # waited for the filler
+    sp.wait()
+    assert not sp.busy
+
+
+def test_the_ex_suffix_heard_as_x_is_fixed():
+    """Whisper wrote "Charizard ex 199/165" as "Charizard X199165" in both H5 runs (2026-11-29)."""
+    from src.voice import ex_suffix
+
+    names = ["Charizard", "Pikachu", "Mew", "Base Set"]
+    assert ex_suffix("Charizard X199165 under $120.", names) == "Charizard ex 199/165 under $120."
+    assert ex_suffix("Mew X 151, near mint", names) == "Mew ex 151, near mint"
+    assert ex_suffix("Mega Charizard X near mint", names) == "Mega Charizard X near mint"
+    assert ex_suffix("a Pikachu x-ray card", names) == "a Pikachu x-ray card"
+    assert ex_suffix("Charizard X199165", []) == "Charizard X199165"  # no vocabulary, no fixes

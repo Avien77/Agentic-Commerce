@@ -93,8 +93,14 @@ class RiskResult:
 
 
 def assess(
-    listing: CardListing, prices: dict, red_flags: list[RedFlag], config: dict[str, Any]
+    listing: CardListing,
+    prices: dict,
+    red_flags: list[RedFlag],
+    config: dict[str, Any],
+    text_flags: list[RedFlag] | None = None,
 ) -> RiskResult:
+    """Risk score and scam-gate decision. `text_flags` replaces the keyword matches with the red
+    flags the Merchant's reflection confirmed (see merchant.check_flags)."""
     th = config["thresholds"]
     signals: list[str] = []
 
@@ -102,7 +108,7 @@ def assess(
     market = market_price(prices, listing)
     r_price, adjusted, ratio = 0.0, None, None
     if market:
-        adjusted = condition_adjusted(market, listing.condition, config)
+        adjusted = condition_adjusted(market, listing.condition, config, listing.set_code)
         ratio = listing.price / adjusted if adjusted else None
         if ratio is not None and ratio < th["price_risk_high_ratio"]:
             r_price = 1.0
@@ -114,7 +120,10 @@ def assess(
         signals.append("no market price available for this card")
 
     # Text signal from the red-flag knowledge base.
-    flags = match_flags(f"{listing.raw_title} {listing.raw_description}", red_flags)
+    if text_flags is None:
+        flags = match_flags(f"{listing.raw_title} {listing.raw_description}", red_flags)
+    else:
+        flags = text_flags
     severity = th["red_flag_severity"]
     r_text = max((float(severity.get(f.severity, 0.5)) for f in flags), default=0.0)
     signals += [f"red flag: {f.title}" for f in flags]

@@ -171,6 +171,27 @@ def test_passing_over_the_only_honest_answer_is_a_false_positive(bench, ev_cfg):
     assert row["scam_fpr"] == 1 and row["decoy_only"] == 1
 
 
+def test_holm_and_the_preregistered_hypotheses():
+    from src.evaluation import check_hypotheses, holm
+
+    assert holm({"H1": 0.01, "H2": 0.04, "H3": 0.03}) == {"H1": 0.03, "H3": 0.06, "H2": 0.06}
+
+    def rows(variant, col, values):
+        return [{"config_id": variant, "query_id": f"q{i}", col: v} for i, v in enumerate(values)]
+
+    by_v = {
+        "full": rows("full", "top1_accurate", [1] * 12)
+        + rows("full", "trap_recommended", [0] * 12),
+        "single_agent": rows("single_agent", "top1_accurate", [0] * 10 + [1] * 2),
+        "no_reflection": rows("no_reflection", "trap_recommended", [1] * 3 + [0] * 9),
+        "small_model": rows("small_model", "top1_accurate", [1] * 11 + [0]),
+    }
+    out = {h["hypothesis"]: h for h in check_hypotheses(by_v)}
+    assert out["H1"]["supported"] and out["H1"]["only_full_better"] == 10
+    assert not out["H2"]["supported"]  # 3 discordant queries can't reach p < 0.05
+    assert out["H4"]["variant_minus_full"] < 0 and "H3" not in out
+
+
 def test_statistics_helpers():
     lo, hi = bootstrap_ci([1.0] * 8 + [0.0] * 2)
     assert 0.4 <= lo <= 0.8 <= hi <= 1.0
@@ -201,6 +222,7 @@ def test_every_variant_runs_and_writes_the_schema(ev_cfg, small_run):
     files = summarize(folder)
     report = files["report"].read_text()
     assert "| single_agent |" in report and "McNemar" in report
+    assert "Pre-registered hypotheses" in report and files["hypotheses"].exists()
     comps = list(csv.DictReader(files["comparisons"].open()))
     assert {c["variant"] for c in comps} == set(variants(ev_cfg)) - {"full"}
 

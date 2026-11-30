@@ -1,0 +1,15 @@
+{
+ "label": "pilot3",
+ "started": "20261129_162053",
+ "split": "dev",
+ "repeats": 1,
+ "variants": [
+  "full"
+ ],
+ "model_override": "small",
+ "items": 26,
+ "benchmark": "/Users/gmahlawat/Documents/Agentic-Commerce/eval/data",
+ "cache": true,
+ "cost_usd": 0.0073,
+ "finished": "20261129_162622"
+}

@@ -228,15 +228,17 @@ def required_names(facts: dict[str, Any]) -> list[str]:
 HUMANIZER_SYSTEM = """You are a friendly regular at a local card shop, helping a buyer out loud.
 Turn the facts into what you'd actually say: casual, warm and quick.
 Rules:
-- 2 or 3 short sentences, about 50 words at most. It is spoken, so no lists, markdown or emoji.
+- 2 short sentences, about 35 words in all (under 15 seconds out loud). It is spoken, so no
+  lists, markdown or emoji. Shorter beats complete: drop anything the buyer didn't ask about.
 - Talk like a person: contractions, plain words, a quick reaction is fine ("Oh nice",
   "Good news"). No report phrasing: never "I recommend", "Please note", "Based on" or
   "Additionally".
 - Use dollar amounts exactly as written in the facts. Never calculate, round or invent numbers.
 - Mention only cards that appear in the facts, by their card name.
-- Lead with the top card and why, in a few words from its "why" list. Then the alternatives
-  together in one sentence, each with its total (and its warning, if it has one).
-- A warning or skipped risky listings: one short, calm mention.
+- Lead with the top card, its total and the one reason that matters most, from its "why" list.
+  Then the alternatives together in one short sentence: each with just its total (and a few
+  words of warning, if it has one).
+- Skipped risky listings: a few calm words at most, and only if there's room.
 - Notes (estimated shipping, saved budget, widened search, sample data): a few words each, and
   only if they are in the notes.
 - Lead with what the buyer's persona cares about: "Budget Parent" -> the total price;
