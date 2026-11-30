@@ -1,6 +1,6 @@
 # Build log: Agentic Commerce
 
-**Last updated:** 2026-11-30 · **Branch:** `voice-ui-evaluation` · **Tests:** 195 passing · **Notebooks:** all 11 run top to bottom offline
+**Last updated:** 2026-11-30 · **Branch:** `voice-ui-evaluation` · **Tests:** 199 passing · **Notebooks:** all 11 run top to bottom offline
 
 This file records how the project is built and how it runs, what every file is for, and what changed when. Read it before touching the code.
 
@@ -61,14 +61,16 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 
 **Evaluation still to run** (the order is in `eval/PREREG.md`; commit it first):
 
-- The main-model comparison on the dev split: Gemini 3.8 Flash against DeepSeek V4.1 Flash 1017 (needs credit).
-- The paid runs on the test split (3 repeats), estimated at about $6.60.
+- The live evaluation: 10 requests (`eval/live_requests.json`), then both team members' labels and the manual Marketplace searches (`docs/labeling.md`), then `python -m src.eval_live score`.
+- The paid runs on the test split (3 repeats) on Gemini 4 Argon: run a pilot and `estimate` first (the $6.60 estimate was for Gemini 3.8 Flash).
 - The judge's check against 20 human ratings.
-- The hand labels for the snapshot (pipeline accuracy on real data).
+- The hand labels for the snapshot (pipeline accuracy on real data): `data/raw/snapshot_labels.csv` now has the links (`docs/labeling.md`, part 1).
 - Speech to text on real recorded voices.
 
 **Known limits:**
 
+- A request can't name one printing within a set: "Umbreon VMAX alternate art from Evolving Skies" matches the regular #95 and the rainbow #214 too (the request has no card number or art type). On the replayed Nov 25 scrape the reply offered the $25 regular and the $82 rainbow as alternatives to the $2,000 alternate art. Found 2026-11-30; not changed (tuning is frozen, eval/PREREG.md).
+- Gemini 4 Argon, the main model since 2026-11-30, is slower than Gemini 3.8 Flash per call (about 4-5 s to read a request against 1.3 s), so live and voice turns take longer.
 - Sample prices are illustrative placeholders, not market data. Replies say so.
 - Market prices are for ungraded single cards only. Graded cards, lots and non-English printings are out of scope.
 - Replies are about 30 words (median, gpt-oss-20b on the dev pilot), about 11 seconds spoken; they were 54 words before 2026-11-29.
@@ -207,7 +209,10 @@ eval/data/ (benchmark, frozen)      python -m src.evaluation run --variants ... 
 | environment | `AGENTIC_LLM=offline` (or `primary`, `small`, `judge`, ...) | overrides `llm.active` for everything; the tests set `offline`; `judge` runs the agents on Groq's gpt-oss-120b |
 | environment | `NB_NO_EXPORT=1` | running a notebook doesn't rewrite `src/` (the tests set it) |
 | `config.yaml` | `llm.active`, `llm.fallback` | model for all agents; model used when the quota runs out |
-| `config.yaml` | `live_eval.requests`, `live_eval.results_dir`, `live_eval.apify_event_prices_usd` | the live evaluation's requests, where runs are kept, what the Marketplace actor charges per listing |
+| `config.yaml` | `live_eval.requests`, `live_eval.results_dir`, `live_eval.listings_per_search`, `live_eval.labelers`, `live_eval.labels_dir` | the live evaluation's requests, where runs are kept, listings per search (40 fits one Free plan's $5 for 10 requests), who labels, where the label sheets go |
+| `config.yaml` / `.env` | `scrape.token_envs` / `APIFY_API_TOKEN`, `APIFY_API_TOKEN2` (or `APIFY_API_KEY2`) | the Apify keys, used in order: a search runs on the first account with this month's credit for it, and moves on if Apify refuses it for credit |
+| `config.yaml` | `scrape.apify_event_prices_usd` | what the Marketplace actor charges per listing ($0.0062 plus $0.0062 for the description on the Free plan) |
+| `config.yaml` / environment | `vertex.project`, `vertex.location` / `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION` | the Google Cloud project and endpoint for Vertex AI (global: the Gemini 4 models are only there) |
 | `config.yaml` | `tcgdex.price_max_age_hours`, `ui.market_printings` | how old a cached TCGdex price may be before a live search fetches it again (24); printings in the page's market-value line (3) |
 | `config.yaml` / environment | `llm.via` / `AGENTIC_VIA` | where the Gemini models run: `vertex` (default; Vertex AI, `VERTEX_API_KEY`, Cloud credit), `direct` (AI Studio, `GEMINI_API_KEY`), `openrouter` |
 | `config.yaml` | `data.use_samples` | samples vs the real snapshot |
@@ -249,6 +254,8 @@ uv run python -m src.eval_live plan                  # the live requests, their 
 uv run python -m src.eval_live run --yes             # every request live (about $1.24 of Apify credit each)
 uv run python -m src.eval_live run --only mewtwo_base --yes   # one request
 uv run python -m src.eval_live run --replay data/raw/live_<time>.json   # a saved scrape again, no Apify charge
+uv run python -m src.eval_live score eval/results/live/*/    # after labelling: agreement, picks, baselines, coverage
+uv run python -m src --ui --live --record            # the live evaluation from the web page: each search is a run
 uv sync                              # Python 3.14 + everything (incl. ipykernel and nbmake)
 uv run pytest                        # all tests offline, incl. running every notebook
 uv run python -m src.nbexport        # export all notebooks to src/
@@ -448,6 +455,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `README.md` | The GitHub front page: what the project does, the four agents, setup, how to run it. | yes |
 | `BUILD_LOG.md` | This file: status, how it runs, what every file is for, and the change log. Update after every change. | yes |
 | `docs/decisions.md` | One line per decision: date, what was decided, why. | yes |
+| `docs/labeling.md` | How the team labels by hand: the snapshot's hand check, the live runs' label sheets (one per person, blind to the system), the manual Marketplace search for coverage, the allowed values, and how `score` uses them. | yes |
 | `eval/schema.py` | Pablo's list of the `results.csv` columns (accuracy, scam recall, policy violations, latency, tokens, cost, ...); the runner (notebook 08) writes these first, then a few of its own. | yes |
 
 ### Files that exist only on your machine
@@ -476,6 +484,71 @@ Not in git, so they don't appear on GitHub. Created as you work.
 
 Newest first.
 
+### 2026-11-30 · The live evaluation from the web page
+
+**Why:** "check if everything is ready for the live testing and then give me commands and step by step guide and then i will run the live testing with the web UI on real data, real scraping". The scripted runner recorded everything, but the web page recorded nothing.
+
+**What changed** (notebooks 04, 08 and 10):
+- `python -m src --ui --live --record`: each search made on the page is kept as a live-evaluation run, the same as the scripted runner's. Each run gets:
+  - its own folder in `eval/results/live/`, with the chat since the last search (including the read-back and "yes"), every LLM call, each step's timing, every listing and the costs
+  - a line in `runs.csv`
+  - the label and coverage sheets in `data/raw/labels/`
+
+  A run whose first message is one of `eval/live_requests.json`'s lines takes that request's id; any other is named after its first message (`web page_<words>`, marked unregistered). Recording uses the live evaluation's settings: no model fallback, a fresh buyer memory, and no LLM or card-reading cache (`live_eval.use_cache: false`), so every call's time and cost is real. Spoken requests are recorded as their transcript.
+- `src/eval_live.py` has a `LiveRecorder` (begin, on_task, end, save) that the page and the scripted runner both use, and `eval_config()` for the settings above. `run_request` is now a short loop over it.
+- Searching the same term twice in a session reuses the scrape (that was already so). It's now marked `reused` and recorded at $0 of Apify credit.
+- 75 listings per search (`merchant.live_limit` and `live_eval.listings_per_search`): $0.93 each, so the 10 requests fit the two $5 Apify accounts (5 searches each) with $0.35 to spare on each. The per-search cap (`merchant.live_max_charge_usd`) went from $1.50 to $1.00, so it stays under the $1.28 an account has left before its 5th search.
+
+**Files:** `src/eval_live.py`, `src/ui.py`, `src/agents/merchant.py`, `config.yaml`, `docs/labeling.md`, notebooks 04, 08 and 10; tests in `tests/test_ui.py`, `tests/test_eval_live.py`, `tests/test_live_search.py`. **Tests:** 199 passing (offline), ruff clean, notebooks match `src/`.
+
+### 2026-11-30 · A second Apify key
+
+**Why:** "i have added one more key with the name APIFY_API_KEY2, so now we have $10 credits on apify, use the 2nd key once the 1st key tokens end".
+
+**What changed** (notebooks 02 and 08):
+- `scrape.token_envs` lists the Apify keys in the order they're used (`APIFY_API_TOKEN`, `APIFY_TOKEN`, `APIFY_API_TOKEN2`, `APIFY_API_KEY2`; the same key twice counts once).
+- Before each search the scraper asks every account for this month's balance and runs on the first one with at least the search's cost left (`search_cost`: listings times `scrape.apify_event_prices_usd`, at most the run's cap). If Apify still refuses a run for credit, it moves to the next account; any other error stops as before. With no account left: "No Apify account has the credit for this search". The web page's live search uses this too.
+- `last_run` (and so each live run's `run.json` and `runs.csv`) records which account paid and any account skipped.
+- `eval_live plan` shows each account's balance, the total, and how many searches that pays for; a live run stops only when no account can pay for a search.
+- The Apify prices moved from `live_eval` to `scrape.apify_event_prices_usd`. `.env.example` lists `APIFY_API_TOKEN2`.
+
+**Files:** `src/pipeline.py`, `src/eval_live.py`, `config.yaml`, `.env.example`, notebooks 00, 02 and 08; tests in `tests/test_pipeline_offline.py`, `tests/test_eval_live.py`. **Tests:** 198 passing (offline), ruff clean, notebooks match `src/`.
+
+### 2026-11-30 · Gemini 4 Argon as the main model, 10 live requests, labelling and scoring
+
+**Why:** "for the 4 requests, instead of 4 make 10 different request ... the main model we will use for now is Gemini pro one (or the best we can get with the vertex AI), we use openrouter later in ablation study ... how can me and Pablo make the live listings ... can u make a csv file ... tell me what and how to do the handcheck of the 1st snapshot".
+
+**Main model** (`config.yaml`, notebook 00; `eval/PREREG.md` amendment 1):
+- `primary` is now Gemini 4 Argon (`gemini-4-argon`) on Vertex AI; `frontier` is Gemini 4 Carbon; the old main model stays as `flash`; DeepSeek is for the ablation study.
+- Comparison on the saved Nov 25 scrape, two requests (Base Set Charizard; Umbreon VMAX alternate art), no cache:
+
+  | Model | Seconds (Charizard, Umbreon) | Output tokens | LLM cost |
+  |---|---|---|---|
+  | Gemini 3.8 Flash | 44, 26 | 2,406, 888 | $0.013, $0.006 |
+  | Gemini 3.1 Pro preview | 42, 27 | 4,137, 2,373 | $0.061, $0.037 |
+  | Gemini 4 Argon | 37, 18 | 1,821, 737 | $0.061, $0.033 |
+  | Gemini 4 Carbon | 338 (one call took 287 s), stopped | 1,827 | $0.061 |
+
+  All four made the same top picks. Costs are tokens times the price from 2026-12-01: Argon and Carbon go from $2/$10 to $4/$20 per 1M tokens that day.
+- Vertex AI calls now go to the project's global endpoint (`vertex.project`, `vertex.location`; `vertex_place()`). With the API key alone they landed in us-central1, where the Gemini 4 models don't exist (404).
+
+**Ten live requests** (`eval/live_requests.json`): Base Set Charizard, Blastoise, Mewtwo and Pikachu; Fossil Gengar; Charizard ex (151); Pikachu VMAX (Vivid Voltage); and the Lugia V, Rayquaza VMAX and Umbreon VMAX alternate arts. They cover vintage and modern, $10 to $2,200 budgets, common to hard to find, and the cards scammers fake most. Each has its kind, its TCGdex market prices (checked today) and why it's there. Searches take `live_eval.listings_per_search` listings (40: $0.50 each, so 10 runs fit Apify's Free plan; `--limit 100` with a paid plan); `plan` shows the cost and a run stops when less than one search's cost is left.
+
+**Labelling and scoring** (`src/eval_live.py`, notebook 08; `docs/labeling.md`):
+- Each run writes, to `data/raw/labels/` (gitignored, they have links), one sheet per person (`live_eval.labelers`: gaurav, pablo) and a sheet for the manual Marketplace search. A person's sheet has every real listing of the run in random order (the dropped ones too) with the request, the link and what a buyer sees, and blank columns: single card, the card (name, set, number, variant, condition), right card for the request, scam (no / suspicious / yes), acceptable buy. The run folder no longer gets `label_sheet.csv`.
+- `score` reads the filled sheets back:
+  - The two people's agreement (share and Cohen's kappa per question) and their disagreements, which count as undecided.
+  - The system's picks against the labels: top pick acceptable, any acceptable, scam or wrong card among the picks, "nothing fits" right, acceptable listings missed and where.
+  - Two naive baselines on the same listings: the cheapest listing naming the card, and Marketplace's first result naming the card.
+  - Card reading against the labels, and right-card listings that were dropped.
+  - Coverage of the manual search.
+  - It writes `labels_<person>.csv` and `coverage.csv` (without links), `score.json` and `score.md` into the run folder, and `scores.md` over several runs.
+- The snapshot's hand-check sheet now has a `link` column (`eval_pipeline sheet`; the existing `data/raw/snapshot_labels.csv` got its links on the Mac, and the old one is kept as `snapshot_labels.before_links.csv`).
+
+**Found on the way:** a request for one printing within a set can't be told from the other printings (see Known limits).
+
+**Files:** `config.yaml`, `src/llm.py`, `src/voice.py`, `src/eval_live.py`, `src/eval_pipeline.py`, `eval/live_requests.json`, `eval/PREREG.md`, `docs/labeling.md` (new), `docs/decisions.md`, notebooks 00, 08 and 09; tests in `tests/test_eval_live.py`, `tests/test_llm.py`, `tests/test_voice.py`, `tests/test_evaluation.py`. **Tests:** 196 passing (offline), ruff clean, notebooks match `src/`.
+
 ### 2026-11-30 · The live evaluation runner
 
 **Why:** "Build the live evaluation runner, every live evaluation run should be captured, the chat needs to be stored, every response by the user by the llm should be stored, how much input tokens each used and how much it took ... how many listings were scraped from where, what details for all of them were collected, what score they received, how much cost it took for scraping and for llm responses."
@@ -489,7 +562,7 @@ Newest first.
 - `label_sheet.csv`: the real listings in random order, only what a buyer sees, with blank columns for people to judge (is it this card, the card, condition, graded or lot, scam or suspicious, acceptable buy).
 - `eval/results/live/runs.csv`: one line per run. Listing links stay out of all of these (Section 14); `data/raw/<run>_links.csv` (gitignored) has them for the people labelling.
 
-A live run needs `--yes`, and stops when less than one search's cap ($1.50) of Apify credit is left. Apify's cost comes from the run's charged events times `live_eval.apify_event_prices_usd` ($0.0062 per listing plus $0.0062 for its description on the Free plan: $1.24 per 100).
+A live run needs `--yes`, and stops when less than one search's cap ($1.50) of Apify credit is left. Apify's cost comes from the run's charged events times `scrape.apify_event_prices_usd` ($0.0062 per listing plus $0.0062 for its description on the Free plan: $1.24 per 100).
 
 **Changes to make it possible:** `LLM.on_call` sees every call (cached and offline ones too); the scraper keeps a record of its last run (`run_record()`, `last_run`); `unusable_reason()` and `trace_items()` say why an item isn't a real listing; the title pre-filter and `identify_listings` can report each listing's fate; `match_reason()` says why a listing doesn't match the request (`find` uses it); the live search's summary carries `scrape`, `trace` and seconds for identifying and pricing. Nothing the agents decide changed. `PriceBook.lookup` now takes the exact card name when the set has one ("Umbreon VMAX", not "Umbreon V").
 

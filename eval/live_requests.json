@@ -1,25 +1,75 @@
 {
-  "about": "Live evaluation requests (src/eval_live.py). Each run says these lines in order; a read-back is answered with live_eval.confirm_reply. Budgets were set from TCGdex market prices on 2026-11-30 (TCGplayer, updated 2026-11-29). Edit before the runs, then write the final list into eval/PREREG.md.",
+  "about": "Live evaluation requests (src/eval_live.py): ten cards across vintage and modern sets, cheap to very expensive, common to hard to find, and the ones scammers fake most. Each run says the line in 'say'; the read-back gets 'yes'. Market prices (near mint) are TCGplayer's via TCGdex on 2026-11-30 (TCGplayer updated them on 2026-11-29). Register this list in eval/PREREG.md before the live runs.",
   "requests": [
     {
       "id": "charizard_base",
       "say": ["Base Set Charizard, lightly played or better, under $900"],
-      "why": "High value vintage card (near mint $1,022.84): the most scam bait, and played copies priced off the vintage condition curve."
+      "kind": "vintage, rare, high value, heavily scammed",
+      "market": "base1-4 holofoil $1,022.84",
+      "why": "The most faked and most re-listed vintage card; played copies have to be priced off the vintage condition curve."
     },
     {
-      "id": "charizard_ex_151",
-      "say": ["Charizard ex from 151 under $40"],
-      "why": "Three printings with very different prices ($7.60, $29.72 and the special illustration rare): the right printing has to be picked."
-    },
-    {
-      "id": "umbreon_vmax",
-      "say": ["Umbreon VMAX from Evolving Skies under $40"],
-      "why": "One name, a $26.11 regular card and a $2,076.70 alternate art: listings that blur the two."
+      "id": "blastoise_base",
+      "say": ["Base Set Blastoise under $250"],
+      "kind": "vintage, rare, mid-high value",
+      "market": "base1-2 holofoil $232.43",
+      "why": "A starter holo that sits next to Charizard in lots and binders: the title check has to keep the single cards."
     },
     {
       "id": "mewtwo_base",
       "say": ["Base Set Mewtwo under $60"],
-      "why": "Mid-range vintage card (near mint $87.50) where condition decides the fair price."
+      "kind": "vintage, uncommon to find in good shape, mid value",
+      "market": "base1-10 holofoil $87.50",
+      "why": "A budget below near mint: only played copies fit, so condition decides the fair price."
+    },
+    {
+      "id": "pikachu_base",
+      "say": ["Base Set Pikachu under $10"],
+      "kind": "vintage, common, cheap",
+      "market": "base1-58 normal $6.45",
+      "why": "The most common name on Marketplace: dozens of other Pikachu cards to tell apart from the one asked for."
+    },
+    {
+      "id": "gengar_fossil",
+      "say": ["Fossil Gengar holo under $250"],
+      "kind": "vintage, rare, edition matters",
+      "market": "base3-5 unlimited holofoil $218.83, 1st edition holofoil $725",
+      "why": "Unlimited fits the budget, 1st edition doesn't: the edition has to be read from the listing."
+    },
+    {
+      "id": "charizard_ex_151",
+      "say": ["Charizard ex from 151 under $40"],
+      "kind": "modern, popular, cheap to mid",
+      "market": "sv03.5-006 $7.60, -183 $29.72, -199 special illustration rare $281.26",
+      "why": "Three printings at very different prices: the right one has to be picked."
+    },
+    {
+      "id": "pikachu_vmax",
+      "say": ["Pikachu VMAX from Vivid Voltage under $20"],
+      "kind": "modern, common, cheap",
+      "market": "swsh4-44 $11.36, -188 rainbow $156.07",
+      "why": "A cheap card with a rainbow version worth 14 times as much."
+    },
+    {
+      "id": "lugia_alt",
+      "say": ["Lugia V alternate art from Silver Tempest under $450"],
+      "kind": "modern chase card, hard to find, high value",
+      "market": "swsh12-186 $424.53 (regular -138 $13.21, full art -185 $17.15)",
+      "why": "A rare alt art whose regular printings cost a few dollars: listings blur them."
+    },
+    {
+      "id": "rayquaza_alt",
+      "say": ["Rayquaza VMAX alternate art from Evolving Skies under $1,200"],
+      "kind": "modern chase card, hard to find, very high value, scammed",
+      "market": "swsh7-218 $1,122.14 (regular -111 $13.03, rainbow -217 $93.62)",
+      "why": "Very expensive and rarely on local Marketplace: few real listings, more fakes."
+    },
+    {
+      "id": "umbreon_alt",
+      "say": ["Umbreon VMAX alternate art from Evolving Skies under $2,200"],
+      "kind": "modern, the most expensive and most faked modern card",
+      "market": "swsh7-215 $2,076.70 (regular -95 $26.11, rainbow -214 $78.43)",
+      "why": "The 'Moonbreon': proxies and fakes everywhere, and the name alone fits a $26 card too."
     }
   ]
 }

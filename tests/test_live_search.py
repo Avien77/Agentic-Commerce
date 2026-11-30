@@ -58,7 +58,7 @@ def test_each_request_picks_from_its_own_fresh_listings(make_live, live_cfg, llm
         "Base Set Charizard under $400", on_task=lambda n, p, _info: events.append((n, p))
     )
     assert scraper.calls == 1 and scraper.terms == ["pokemon charizard base set"]
-    assert scraper.limit == live_cfg["merchant"]["live_limit"] == 100
+    assert scraper.limit == live_cfg["merchant"]["live_limit"] == 75
     assert scraper.cap == live_cfg["merchant"]["live_max_charge_usd"]
     live = state["live_search"]
     assert live["scraped"] == 28 and live["kept"] > 0

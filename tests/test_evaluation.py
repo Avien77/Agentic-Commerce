@@ -27,6 +27,7 @@ from src.evaluation import (
     judge,
     judge_agreement,
     mcnemar,
+    model_prices,
     rating_sheet,
     read_rows,
     run,
@@ -278,8 +279,15 @@ def test_estimate_prices_each_variant_on_its_own_model(ev_cfg, small_run):
         w.writerows(rows)
     est = {e["variant"]: e for e in estimate(ev_cfg, folder, ["full", "frontier_single"], 60, 3)}
     assert est["full"]["query_runs"] == 180
-    assert est["full"]["cost_usd"] == pytest.approx(180 * (10000 * 0.75 + 500 * 3.75) / 1e6, 0.01)
-    assert est["frontier_single"]["cost_usd"] > est["full"]["cost_usd"]
+    prices = model_prices(ev_cfg)
+
+    def cost(variant, model_key):
+        pin, pout = prices[ev_cfg["models"][model_key]]
+        return est[variant]["query_runs"] * (10000 * pin + 500 * pout) / 1e6
+
+    assert est["full"]["cost_usd"] == pytest.approx(cost("full", "primary"), 0.01)
+    assert est["frontier_single"]["cost_usd"] == pytest.approx(cost("frontier_single", "frontier"),
+                                                               0.01)  # fmt: skip
 
 
 def test_screening_shows_the_test_traps_are_harder(ev_cfg, bench):

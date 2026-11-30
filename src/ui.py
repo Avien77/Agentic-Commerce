@@ -13,6 +13,7 @@ sends them to the page as they arrive (server-sent events) and serves the page i
 
 import argparse
 import json
+import tempfile
 import threading
 import time
 import webbrowser
@@ -525,15 +526,30 @@ class BrowserChat:
     microphone button, with a `PageVoice`) as audio, transcribed first, and their reply and
     the lines said during the search are read aloud by the page."""
 
-    def __init__(self, chat: ChatSession, board: LiveBoard, voice: PageVoice | None = None):
+    def __init__(self, chat: ChatSession, board: LiveBoard, voice: PageVoice | None = None,
+                 recorder: Any = None):  # fmt: skip
         self.chat, self.board, self.voice = chat, board, voice
         self.narrator = Narrator(board, chat.cfg) if voice else None
+        self.recorder = recorder  # an eval_live.LiveRecorder with --record: each search is a run
         self._lock = threading.Lock()
 
     def start(self) -> None:
         line = self.chat.opening()
         if line:
             self.board.say("assistant", line)
+            if self.recorder:
+                self.recorder.note("assistant", line)
+
+    def _recorded(self, on_task: Callable) -> Callable:
+        """`on_task` for the page, and for the recorder too when there is one."""
+        if self.recorder is None:
+            return on_task
+
+        def both(*args: Any, **kwargs: Any) -> None:
+            on_task(*args, **kwargs)
+            self.recorder.on_task(*args, **kwargs)
+
+        return both
 
     def submit(self, text: str) -> tuple[bool, str]:
         """Start a turn; (False, why) if the text is empty or a turn is still running."""
@@ -574,22 +590,35 @@ class BrowserChat:
         """One turn, on the calling thread (the page's turns run on a worker). A spoken one
         (`via="voice"`) is narrated, and its reply comes with the sentences to read aloud."""
         spoken = via == "voice" and self.narrator is not None
+        rec = self.recorder
         try:
             self.board.begin_turn(text, via)
+            if rec:
+                rec.begin(text, via=via)
             llm = getattr(self.chat, "llm", None)
             mark = llm.mark() if llm else None
             if spoken:
                 with self.narrator as narrator:
-                    reply, state = self.chat.send(text, on_task=narrator.on_task)
+                    reply, state = self.chat.send(text, on_task=self._recorded(narrator.on_task))
                 self.board.end_turn(reply, state, "voice", say=self.voice.parts(reply),
                                     answered=llm.answered_by(mark) if llm else [])  # fmt: skip
             else:
-                reply, state = self.chat.send(text, on_task=self.board.on_task)
+                reply, state = self.chat.send(text, on_task=self._recorded(self.board.on_task))
                 self.board.end_turn(reply, state, answered=llm.answered_by(mark) if llm else [])
+            if rec:
+                rec.end(reply, state)
+                if state.get("live_search"):  # a search happened: that's one run
+                    out = rec.save()
+                    print(f"[record] saved {out}; label sheets in "
+                          f"{self.chat.cfg['live_eval']['labels_dir']}/{out.name}_*.csv")  # fmt: skip
         except LLMError as e:
             self.board.error(f"LLM error: {e}")
+            if rec:
+                rec.error(e)
         except Exception as e:  # noqa: BLE001 - one failed turn must not stop the page
             self.board.error(f"{type(e).__name__}: {e}")
+            if rec:
+                rec.error(e)
         finally:
             if locked:
                 self._lock.release()
@@ -772,14 +801,31 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-mic", action="store_true", help="no microphone button (typing only)")
     ap.add_argument("--session", default="web", help="buyer-memory session id")
     ap.add_argument("--db", help="buyer-memory SQLite file (default data/buyer_memory.sqlite)")
+    ap.add_argument("--record", action="store_true",
+                    help="with --live or --replay: keep each search as a live-evaluation run "
+                         "(eval/results/live, label sheets in data/raw/labels)")  # fmt: skip
     add_live_options(ap)
     args = ap.parse_args(argv)
 
     cfg = load_config()
-    live_mode(cfg, args.live, args.replay)
+    if args.record and not (args.live or args.replay):
+        ap.error("--record needs --live (or --replay FILE)")
+    if args.record:  # the live evaluation's settings (src/eval_live.py)
+        from src.eval_live import eval_config
+
+        cfg = eval_config(cfg, args.replay)
+    else:
+        live_mode(cfg, args.live, args.replay)
     llm = make_llm(cfg, "offline" if args.offline else None)
     data = load_data(cfg)
-    memory = BuyerMemory(args.db) if args.db else BuyerMemory()
+    if args.record:
+        llm.fallback = None  # a run never changes models halfway (eval/PREREG.md)
+    if args.db:
+        memory = BuyerMemory(args.db)
+    elif args.record:
+        memory = BuyerMemory(Path(tempfile.mkdtemp()) / "buyer.sqlite")  # no earlier chats
+    else:
+        memory = BuyerMemory()
     app = build_graph(cfg, memory=memory, llm=llm, data=data)
     voice = None
     if not args.no_mic:
@@ -789,10 +835,18 @@ def main(argv: list[str] | None = None) -> int:
         voice.warm_up()
     info = run_info(cfg, data, llm, "typed", mic=voice is not None)
     board = LiveBoard(cfg, data, CardDetails(cfg, offline=args.offline), info=info)
-    chat = BrowserChat(ChatSession(app, args.session, cfg, llm=llm), board, voice)
+    recorder = None
+    if args.record:
+        from src.eval_live import LiveRecorder
+
+        recorder = LiveRecorder(cfg, llm, data, via="web page", replay=args.replay)
+    chat = BrowserChat(ChatSession(app, args.session, cfg, llm=llm), board, voice, recorder)
     page = open_page(cfg, data, llm, "typed", chat, args.port,
                      False if args.no_browser else None, board)  # fmt: skip
     print(f"model: {llm.label} | listings: {info['listings']}")
+    if recorder:
+        print(f"Recording: each search is a run in {cfg['live_eval']['results_dir']} "
+              f"({cfg['merchant']['live_limit']} listings per search)")  # fmt: skip
     print(f"Open {page.url} (Ctrl+C here to stop)")
     chat.start()
     try:

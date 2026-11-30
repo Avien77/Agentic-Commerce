@@ -102,3 +102,63 @@ picks at least once (EV002, EV019, EV022, EV028, EV029, EV034, EV054, EV073, EV0
 that was seen, nothing was changed to target them: the red-flag check's prompt uses only
 dev-split examples, and `tests/test_red_flags.py` fails if any keyword in the knowledge base
 appears in a test-split scam. The last tuning change was made before this file.
+
+## Amendment 1, 2026-11-30 (before any test-split or live run)
+
+Committed before the first test-split run and before any live evaluation run; each change also
+has a line in `docs/decisions.md`.
+
+1. **The main model is Gemini 4 Argon** (`gemini-4-argon`, on Vertex AI), chosen by the team,
+   instead of the Gemini 3.8 Flash against DeepSeek comparison above. The team wanted the main
+   model to be a Pro-class Gemini, the best it can run on its Google Cloud credit. Four Gemini
+   models ran the same two requests through the whole system on the saved Nov 25 scrape
+   (2026-11-30, no cache). All four made the same top picks.
+
+   | Model | Seconds (Charizard, Umbreon) | Output tokens | LLM cost |
+   |---|---|---|---|
+   | Gemini 3.8 Flash | 44, 26 | 2,406, 888 | $0.013, $0.006 |
+   | Gemini 3.1 Pro preview | 42, 27 | 4,137, 2,373 | $0.061, $0.037 |
+   | Gemini 4 Argon | 37, 18 | 1,821, 737 | $0.061, $0.033 |
+   | Gemini 4 Carbon | 338 (one call took 287 s), not finished | 1,827 | $0.061 |
+
+   The costs are tokens times the price from 2026-12-01 ($4 / $20 per 1M tokens for Argon and
+   Carbon). In a check of the request reader, Argon and Carbon read "the alt art moonbreon" as
+   Umbreon VMAX; 3.1 Pro read it as a card called "Moonbreon". Argon is the main model;
+   Carbon becomes `frontier` (Ablation 6, `frontier_single`). DeepSeek V4.1 Flash 1017 and the
+   other OpenRouter models move to the ablation study. The other roles stay: `small`
+   gpt-oss-20b, judge gpt-oss-120b (another family than Gemini).
+2. **The live evaluation** (`src/eval_live.py`) is added. It is descriptive, with no hypothesis
+   tests: there are only 10 requests.
+   - **Requests:** the 10 in `eval/live_requests.json` at this commit, one run each. Vintage
+     and modern cards, $10 to $2,200 budgets, common to hard to find, and the cards scammers
+     fake most. Each is searched live on Facebook Marketplace (Detroit) with
+     `live_eval.listings_per_search` listings. That is 40 on Apify's Free plan; whatever
+     number is used, all 10 runs use the same one, and it is reported. The main model runs
+     with no fallback and fresh buyer memory. A read-back is answered "yes".
+   - **Truth:** Gaurav and Pablo each label every real listing of every run, on their own and
+     without seeing the system's choices, following `docs/labeling.md`:
+     - single card or not
+     - which card it is
+     - the right card for the request or not
+     - scam (no / suspicious / yes)
+     - an acceptable buy for the request or not
+
+     Where they disagree, the listing counts as undecided. Agreement is reported as the
+     share of the same answers and Cohen's kappa per question.
+   - **Metrics, per run and over the 10 runs:**
+     - the top pick is an acceptable buy
+     - any spoken pick is acceptable
+     - a scam or suspicious listing among the picks
+     - the wrong card among the picks
+     - "nothing fits" said and right
+     - acceptable listings missed, with the step that lost them
+     - the card read from each listing against the labels
+     - listings of the right card dropped by the title check or the scope filter
+     - seconds per step and per run
+     - LLM and Apify cost per run
+   - **Baselines,** on the same listings and the same metrics:
+     - the cheapest listing whose title names the card
+     - Marketplace's first result that names the card
+   - **Coverage:** within an hour of each run, one of us searches Marketplace by hand with
+     the same search text and records the first 20 results. Coverage is the share of the
+     right-card listings found by hand that the scrape also has.

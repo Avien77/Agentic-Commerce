@@ -37,7 +37,7 @@ import numpy as np
 
 from src.config import env, load_config, repo_path
 from src.graph import ChatSession, add_live_options, build_graph, live_mode
-from src.llm import LLMError, gemini_client, llm_via, make_llm
+from src.llm import LLMError, gemini_client, llm_via, make_llm, vertex_place
 from src.memory import BuyerMemory
 from src.pipeline import load_data
 from src.ui import CardDetails, LiveBoard, open_page, run_info
@@ -192,6 +192,7 @@ class Transcriber:
         self.names = [*v["stt_vocabulary"], *names]  # for ex_suffix (empty: no fixes at all)
         self._groq, self._gemini = groq, gemini
         self.vertex = llm_via(config) == "vertex"
+        self.place = vertex_place(config)
 
     def transcribe(self, rec: Recording) -> tuple[str, str]:
         """(transcript, "groq" or "gemini")."""
@@ -229,7 +230,7 @@ class Transcriber:
         from google.genai import types
 
         if self._gemini is None:
-            self._gemini = gemini_client(self.vertex)
+            self._gemini = gemini_client(self.vertex, *self.place)
         mime = AUDIO_TYPES.get(Path(rec.filename).suffix.lower(), "audio/wav")
         result = self._gemini.models.generate_content(
             model=self.models["stt_fallback"],

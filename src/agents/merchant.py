@@ -408,13 +408,15 @@ def make_searching_node(
         listings = pool.listings
         if use_live and q.card_name:
             term = live_term(q, cfg)
-            if term not in fresh_by_term:
+            reused = term in fresh_by_term  # the same search again: no new scrape
+            if not reused:
                 progress("searching", term=term)
                 model = llm or make_llm(cfg)
                 real = pool.prices if pool.source != "samples" else real_prices(cfg)
                 book = pricebook or PriceBook(cfg, real)
                 fresh_by_term[term] = live_refresh(pool, q, cfg, model, scraper_for_live(), book)
-            listings, update["live_search"] = fresh_by_term[term]
+            listings, summary = fresh_by_term[term]
+            update["live_search"] = {**summary, "reused": True} if reused else summary
 
         candidates = find(listings, q, cfg, relaxed=relaxed)
         timings = dict(state.get("stage_timings", {}))

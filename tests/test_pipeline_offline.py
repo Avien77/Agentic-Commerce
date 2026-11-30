@@ -2,13 +2,17 @@
 prices, with fake Apify and TCGdex clients."""
 
 import json
+from types import SimpleNamespace
 from typing import ClassVar
+
+import pytest
 
 from src.config import ROOT
 from src.pipeline import (
     IdentifiedCache,
     MarketplaceScraper,
     PriceBook,
+    SourceError,
     TCGdex,
     anon_id,
     anonymize,
@@ -126,6 +130,57 @@ def test_scraper_sends_actor_input_and_reads_run_object(cfg, tmp_path):
     run = scraper.last_run  # what the live evaluation keeps about the search
     assert run["source"] == "apify" and run["items"] == 3 and run["terms"] == ["pokemon charizard"]
     assert run["file"].endswith(".json") and run["id"] is None  # the fake run has no id
+
+
+class Account(FakeApify):
+    """A fake Apify account: `left` dollars of this month's $5 (None: Apify won't say), and a
+    call that fails with `error` if given."""
+
+    def __init__(self, items, left, error=None):
+        super().__init__(items)
+        self.left, self.error = left, error
+
+    def user(self):
+        if self.left is None:
+            raise RuntimeError("no balance")
+        limits = SimpleNamespace(current=SimpleNamespace(monthly_usage_usd=5.0 - self.left),
+                                 limits=SimpleNamespace(max_monthly_usage_usd=5.0))  # fmt: skip
+        return SimpleNamespace(limits=lambda: limits)
+
+    def call(self, run_input, max_total_charge_usd):
+        if self.error:
+            raise RuntimeError(self.error)
+        return super().call(run_input, max_total_charge_usd)
+
+
+def test_a_search_moves_to_the_next_apify_account_when_credit_runs_out(cfg, tmp_path):
+    cfg["data"]["raw_dir"] = str(tmp_path)
+    first_, second = Account(RAW[:3], left=0.10), Account(RAW[:2], left=5.0)
+    scraper = MarketplaceScraper(cfg, clients=[first_, second])
+    assert len(scraper.search(["pokemon mewtwo"], 40, 1.5)) == 2  # $0.10 < $0.50 for 40
+    assert first_.run_input is None and scraper.last_run["account"] == 2
+    assert "account 1 has $0.10 left" in scraper.last_run["skipped"][0]
+
+    first_ = Account(RAW[:3], left=None, error="Monthly usage hard limit exceeded")
+    scraper = MarketplaceScraper(cfg, clients=[first_, Account(RAW[:2], left=None)])
+    assert len(scraper.search(["pokemon mewtwo"], 40, 1.5)) == 2  # refused for credit: next one
+    assert scraper.last_run["account"] == 2
+
+    broke = MarketplaceScraper(cfg, clients=[Account(RAW, left=0.0), Account(RAW, left=0.2)])
+    with pytest.raises(SourceError, match="No Apify account has the credit"):
+        broke.search(["pokemon mewtwo"], 40, 1.5)
+    other = MarketplaceScraper(cfg, clients=[Account(RAW, left=None, error="actor not found"),
+                                             Account(RAW, left=5.0)])  # fmt: skip
+    with pytest.raises(SourceError, match="actor not found"):  # not a credit problem: no switch
+        other.search(["pokemon mewtwo"], 40, 1.5)
+
+
+def test_apify_keys_in_order_each_once(cfg, monkeypatch):
+    from src.pipeline import apify_tokens
+
+    keys = {"APIFY_API_TOKEN": "k1", "APIFY_TOKEN": "k1", "APIFY_API_KEY2": "k2"}
+    monkeypatch.setattr("src.pipeline.env", lambda name: keys.get(name))
+    assert apify_tokens(cfg) == ["k1", "k2"]
 
 
 def test_run_record_reads_dicts_and_run_objects():
