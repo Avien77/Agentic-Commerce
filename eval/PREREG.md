@@ -28,7 +28,10 @@ higher top-1 accuracy wins; within 5 points, fewer scams among the picks
 (`trap_recommended`), then the shorter median time per query. The result and the choice get a
 line in `docs/decisions.md`. The chosen model is `primary` for every multi-agent variant and
 for `single_agent`. The other roles stay: `small` gpt-oss-20b (Groq), `frontier` Gemini 3.1
-Pro preview, judge gpt-oss-120b (Groq, another family than either candidate).
+Pro preview, judge gpt-oss-120b (Groq, another family than either candidate). The Gemini
+models run on Google Cloud's Vertex AI (`llm.via: vertex`, paid from Cloud credit): the same
+models as through AI Studio, and every results row's `answered_by` says where each answer came
+from.
 
 ## Metrics (per query, `eval/schema.py`)
 

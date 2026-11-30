@@ -16,6 +16,7 @@ import json
 import threading
 import time
 import webbrowser
+from collections import Counter
 from collections.abc import Callable
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,7 +35,7 @@ from src.memory import BuyerMemory
 from src.pipeline import MarketData, TCGdex, load_data, set_display_name
 from src.schemas import EvaluatedListing
 from src.state import AgentState
-from src.tools.prices import condition_adjusted
+from src.tools.prices import condition_adjusted, pick_variant_price
 
 PAGE = repo_path("src/web/index.html")  # hand-written, like nbexport.py
 
@@ -224,6 +225,50 @@ def funnel(state: AgentState, data: MarketData) -> dict[str, Any]:
     return {"steps": steps, "dropped": dropped, "live": {k: live[k] for k in keep if k in live}}
 
 
+def market_summary(
+    state: AgentState, data: MarketData, config: dict[str, Any], details: CardDetails | None = None
+) -> dict[str, Any] | None:
+    """The market value of the card asked for, for the line above the listings: the printings
+    a live search priced on TCGdex for this request, then the printings among the listings
+    that match it (most listings first), at most `ui.market_printings`. These are the same
+    prices the ranking compares each listing with. None for a price check (it has its own)."""
+    q = state.get("parsed_query")
+    if q is None or q.is_consultative:
+        return None
+    live = state.get("live_search") or {}
+    counts = Counter(x.card_key for x in state.get("candidate_listings") or [] if x.card_key)
+    keys = dict.fromkeys([*(live.get("market_keys") or []), *(k for k, _ in counts.most_common())])
+    printings, seen = [], set()
+    for key in keys:
+        entry = data.prices.get(key) or {}
+        variants = entry.get("variants") or {}
+        price = pick_variant_price(variants, q.variant)
+        set_id, _, number = key.rpartition("-")
+        if not price or (set_id, number.lstrip("0")) in seen:
+            continue
+        seen.add((set_id, number.lstrip("0")))
+        cond = q.min_condition if q.min_condition not in (None, "NM") else None
+        product = (details.get(key) if details else {}).get("tcgplayer_product")
+        printings.append({
+            "card": entry.get("name"),
+            "set": entry.get("set_name") or set_display_name(set_id, config),
+            "number": number,
+            "variant": next((k for k, v in variants.items() if v == price), None),
+            "price": price,
+            "others": {k: v for k, v in variants.items() if v != price},
+            "condition": cond,
+            "for_condition": condition_adjusted(price, cond, config, set_id) if cond else None,
+            "listings": counts.get(key, 0),
+            "source": market_source(entry, data.source),
+            "updated": (entry.get("updated") or "")[:10] or None,
+            "fetched": (entry.get("fetched") or "")[:10] or None,
+            "url": f"https://www.tcgplayer.com/product/{product}" if product else None,
+        })  # fmt: skip
+        if len(printings) == int(config["ui"].get("market_printings", 3)):
+            break
+    return {"printings": printings} if printings else None
+
+
 def results(
     state: AgentState,
     data: MarketData,
@@ -258,6 +303,7 @@ def results(
         "rejected": rows(rejected, False),
         "rejected_total": len(rejected),
         "funnel": funnel(state, data),
+        "market": market_summary(state, data, config, details),
         "price_check": state.get("price_check"),
         "timings": state.get("stage_timings") or {},
         "reply_source": state.get("response_source"),

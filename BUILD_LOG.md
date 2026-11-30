@@ -1,6 +1,6 @@
 # Build log: Agentic Commerce
 
-**Last updated:** 2026-11-29 · **Branch:** `voice-ui-evaluation` · **Tests:** 177 passing · **Notebooks:** all 11 run top to bottom offline
+**Last updated:** 2026-11-30 · **Branch:** `voice-ui-evaluation` · **Tests:** 186 passing · **Notebooks:** all 11 run top to bottom offline
 
 This file records how the project is built and how it runs, what every file is for, and what changed when. Read it before touching the code.
 
@@ -52,6 +52,7 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 **Built, not run with a key yet:**
 
 - OpenRouter as a third LLM provider (`openrouter:<model id>`, e.g. `deepseek`; `AGENTIC_VIA=openrouter` moves the Gemini models there). Tested with a fake API; needs `OPENROUTER_API_KEY` with credit.
+- Gemini on Google Cloud's Vertex AI (`llm.via: vertex`, now the default), paid from the $300 Cloud credit. Tested with a fake client; needs `VERTEX_API_KEY` in `.env`.
 
 **Not built yet:**
 
@@ -72,7 +73,7 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 - Replies are about 30 words (median, gpt-oss-20b on the dev pilot), about 11 seconds spoken; they were 54 words before 2026-11-29.
 - Played vintage cards: the condition curve for Wizards-era sets (LP 0.62, MP 0.45, HP 0.34) comes from 3 price sources for Base Set and Base Set 2 Charizard; other vintage cards may differ. Fixed the too-cheap flags on honest played Base Set holos (2026-11-29).
 - The Gemini free tier runs out after a day of testing; the agents then answer with the fixed template.
-- As of 2026-11-26 the Gemini key's project is out of prepaid credit (Gemini answers 402, "Your prepayment credits are depleted"). It won't reset by itself: top up in AI Studio, or run on Groq with `AGENTIC_LLM=judge` (gpt-oss-120b). The web page currently runs that way.
+- As of 2026-11-26 the AI Studio key's project is out of prepaid credit (Gemini answers 402, "Your prepayment credits are depleted"), and the Cloud credit can't top it up. Since 2026-11-30 Gemini runs on Vertex AI instead (`llm.via: vertex`), billed to the Cloud account and its $300 credit (expires 2027-01-31; after it, the card on the account is charged). Without `VERTEX_API_KEY` yet, run on Groq with `AGENTIC_LLM=judge` (gpt-oss-120b).
 - Whisper still misspells some card names even with the vocabulary prompt ("Blast Toys", "Mewo"); the intent step has read every one correctly so far. "New X" is now corrected to "Mew ex" (`voice.stt_corrections`).
 - Scams in wording the knowledge base doesn't have: the red-flag check catches some (5 of the 9 test-split scams seen in dev pilots), not all.
 
@@ -204,6 +205,8 @@ eval/data/ (benchmark, frozen)      python -m src.evaluation run --variants ... 
 | environment | `AGENTIC_LLM=offline` (or `primary`, `small`, `judge`, ...) | overrides `llm.active` for everything; the tests set `offline`; `judge` runs the agents on Groq's gpt-oss-120b |
 | environment | `NB_NO_EXPORT=1` | running a notebook doesn't rewrite `src/` (the tests set it) |
 | `config.yaml` | `llm.active`, `llm.fallback` | model for all agents; model used when the quota runs out |
+| `config.yaml` | `tcgdex.price_max_age_hours`, `ui.market_printings` | how old a cached TCGdex price may be before a live search fetches it again (24); printings in the page's market-value line (3) |
+| `config.yaml` / environment | `llm.via` / `AGENTIC_VIA` | where the Gemini models run: `vertex` (default; Vertex AI, `VERTEX_API_KEY`, Cloud credit), `direct` (AI Studio, `GEMINI_API_KEY`), `openrouter` |
 | `config.yaml` | `data.use_samples` | samples vs the real snapshot |
 | `config.yaml` / command line | `merchant.live` / `--live` | live Marketplace search per confirmed request (costs Apify credit) |
 | `config.yaml` / command line | `merchant.live_replay` / `--replay FILE` | the live path on a saved scrape (free) |
@@ -399,14 +402,14 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `tests/test_memory.py` | Pablo's: saving and updating a profile, query history. |
 | `tests/test_orchestrator_consumer.py` | Pablo's: the routers and an end-to-end graph run with fake agents. |
 | `tests/test_platform_consumer_fixes.py` | Regression tests for the bugs fixed in review: stated persona vs saved persona, the printing question. |
-| `tests/test_pipeline_offline.py` | Anonymizing (listing signals, placeholder prices), the title pre-filter, card identification in parallel batches and the identified-card cache, `identify_listings`, scope filter, set-name lookup and aliases, printed set size, TCGdex card verification, promo numbers, the review sheet, the Apify input and response, a full `run_ingest` with fake Apify and TCGdex. |
+| `tests/test_pipeline_offline.py` | Anonymizing (listing signals, placeholder prices), the title pre-filter, card identification in parallel batches and the identified-card cache, `identify_listings`, scope filter, set-name lookup and aliases, printed set size, TCGdex card verification, prices fetched again when old and the card asked for looked up, promo numbers, the review sheet, the Apify input and response, a full `run_ingest` with fake Apify and TCGdex. |
 | `tests/test_merchant.py` | Search filters, red-flag matching, risk on traps and decoys, the two nodes, ablation 3 (no reflection), price check. |
 | `tests/test_humanizer.py` | The number check, the retry with the error, the template fallback (the casual wording, reasons not repeated, each alternative's warning), the "over budget by" wording. |
 | `tests/test_graph_offline.py` | The whole graph: all 10 sample queries, the clarify turn, memory across turns, price check, the AI disclosure, `python -m src`. |
 | `tests/test_dialogue.py` | The conversation: greeting and small talk, a reply to the greeting that is already a request, the read-back, corrections and their limit, clarify then read-back, price checks without one, the read-back wording, reading yes, no and corrections, the sample-data note said once. |
 | `tests/test_live_search.py` | Live search with a replayed scrape and fake TCGdex: picks only fresh listings at TCGdex prices, progress events in order, no second scrape for the same search, never the sample prices. |
 | `tests/test_voice.py` | The voice chat with fake speech services: WAV format, speech wording, the Whisper → Gemini fallback, the Edge-TTS fallback, silence limit and clip cache, the filler starting with EVALUATING and none on a clarifying question, the live-search, progress and still-working lines, the spoken greeting, silent recordings, streamed turns matching plain ones, `python -m src --voice`. |
-| `tests/test_ui.py` | The web page offline: the events of a conversation, each listing's market value, source and seller side, links and the funnel on a live search, card details fetched once and never offline, "nothing fits", one typed message at a time, a failed turn, the web server (page, events with resume, chat, voice mode refusing typing), the voice chat mirrored to the page, `python -m src --ui`; the microphone: a recording transcribed, narrated and its reply read aloud, what it refuses (off, too short, a failed transcription), each line in the voice chat's voice with fixed lines cached, the warm-up, the search lines of a spoken live search. |
+| `tests/test_ui.py` | The web page offline: the events of a conversation, the market value of the card asked for, each listing's market value, source and seller side, links and the funnel on a live search, card details fetched once and never offline, "nothing fits", one typed message at a time, a failed turn, the web server (page, events with resume, chat, voice mode refusing typing), the voice chat mirrored to the page, `python -m src --ui`; the microphone: a recording transcribed, narrated and its reply read aloud, what it refuses (off, too short, a failed transcription), each line in the voice chat's voice with fixed lines cached, the warm-up, the search lines of a spoken live search. |
 | `tests/test_evaluation.py` | The evaluation offline: the committed benchmark matches the code, the pool's balance and neutral ids, dates moving with today, the query mix, an answer key that never accepts a trap, the collector oracle, price-check keys, each metric, every variant running and writing the schema, memory scripts with and without memory, the cost cap, the single agent's one call, the judge with the rating sheet and agreement, the cost estimate, the scam screening, the pipeline evaluation and label sheet, the word error rate, speech to text with fake services, H5 timing, TTS latency, `python -m src.evaluation`. |
 | `tests/test_llm.py` | Model routing, the quota fallback, and that every schema sent to Gemini is one Gemini accepts. |
 | `tests/test_notebooks.py` | Every module matches its notebook, and every notebook runs top to bottom. |
@@ -420,7 +423,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `pyproject.toml` | Defines the project for uv: Python 3.14, runtime dependencies, dev tools (pytest, ruff, pre-commit, ipykernel, nbmake), pytest and ruff settings. Change dependencies with `uv add` / `uv remove`. | rarely |
 | `uv.lock` | The exact version of every package, so both laptops and CI install the same thing. | tool (uv) |
 | `.python-version` | Tells uv which Python to use: 3.14. | rarely |
-| `.env.example` | The names of the three keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `APIFY_API_TOKEN`); copy it to `.env` and fill them in. | rarely |
+| `.env.example` | The names of the keys (`VERTEX_API_KEY` for Gemini on Vertex AI, `GROQ_API_KEY`, `APIFY_API_TOKEN`; optional `GEMINI_API_KEY` for AI Studio and `OPENROUTER_API_KEY`); copy it to `.env` and fill them in. | rarely |
 | `.gitignore` | What git never commits: `.env`, `.venv`, caches, SQLite files, raw scrapes, `.DS_Store`, the TCGdex set cache. | rarely |
 | `.pre-commit-config.yaml` | Pablo's optional git hooks (ruff and pytest before each commit), active only after `pre-commit install`. It pins ruff 0.8.0 while the project uses 0.17.6, so update the pin before relying on it. | rarely |
 | `.github/workflows/ci.yml` | GitHub Actions: on every pull request and push to `main`, installs Python 3.14 and the locked packages, runs ruff (lint and format) and pytest, which includes running the notebooks. | rarely |
@@ -461,6 +464,35 @@ Not in git, so they don't appear on GitHub. Created as you work.
 ## Change log
 
 Newest first.
+
+### 2026-11-30 · Today's TCGdex price, and the market value above the listings
+
+**Why:** "when the user query for a certain card, the system should also look at TCGdex to check the current market value of the card, use that to sort the listings scraped and also tell the user on the web UI that the current market value of the card is $xyz on TCGdex". TCGdex was already used for each listing's market price (the scam check, the deal part of the score, each listing's market value on the page), but a cached price was never fetched again, and the page had no line for the card asked for.
+
+**What changed** (notebooks 02, 04, 10):
+- **Prices are kept current.** Each TCGdex price records when it was fetched (`fetched`, next to TCGplayer's own `updated`). A live search fetches a card's price again when the cached one is older than `tcgdex.price_max_age_hours` (24); if TCGdex fails, the older price stays. Prices cached before today have no fetch time, so the first live search refreshes them. The benchmark's prices (`eval/data/prices.json`) are frozen and never fetched.
+- **The card asked for is priced on TCGdex at search time** (`PriceBook.lookup`, `requested_prices`): the cards in the requested set with a matching name, exact name first, up to 3. It happens even when no listing matches, and the live search's summary keeps the keys (`market_keys`). Without a set in the request there are too many printings, so the line falls back to the printings among the matching listings.
+- **The page shows the market value at the top of the results** (`market_summary`): for the card asked for, its TCGplayer market price via TCGdex near mint for the asked variant, the price for the condition asked for, the other versions' prices, how many listings match it, when TCGplayer updated it and when it was fetched, and the TCGplayer link. With several printings among the matches it shows up to 3 (`ui.market_printings`) and says each listing is compared with its own. Price checks keep their own box. Sample prices say they are sample prices.
+- **The ranking is unchanged** (tuning is frozen): it already compares each listing's total with its printing's market price for its condition (the deal part, 15-45% of the score by buyer type) and treats a price far under market as a scam signal. It now does so with today's price on live searches.
+
+**Checked on the Mac:** real TCGdex lookups took 0.0-0.3 s each: Base Set Mewtwo $87.50 holofoil, Base Set Charizard $1,022.84, Base Set Pikachu $6.45, Obsidian Flames Charizard ex 3 printings ($4.21, $16.61, $86.08), all updated by TCGplayer on 2026-11-29. The page (offline, samples) showed "Market value: Charizard, Base Set #4, holofoil (5 matching listings), $380.00 near mint, Sample price (made up for testing, not a real market price), See it on TCGplayer" above the funnel, with no console errors.
+
+**Files:** `src/pipeline.py`, `src/agents/merchant.py`, `src/ui.py`, `src/web/index.html`, `config.yaml`, notebooks 02, 04 and 10; tests in `tests/test_pipeline_offline.py`, `tests/test_live_search.py`, `tests/test_ui.py`. **Tests:** 186 passing (offline, here and on the Mac), ruff clean, notebooks match `src/`.
+
+### 2026-11-30 · Gemini on Vertex AI, paid from the Google Cloud credit
+
+**Why:** "I have $300 of google cloud credits can i use them here somehow for api keys". The credit can't pay for AI Studio (the Gemini API key the project used, whose prepaid balance is empty), nor for non-Google models on Google Cloud. It does pay for the same Gemini models on Vertex AI (now part of Gemini Enterprise Agent Platform), at the same prices.
+
+**What changed** (notebooks 00, 09):
+- `llm.via` takes `vertex` (now the default in `config.yaml`), next to `direct` (AI Studio) and `openrouter`; `AGENTIC_VIA` overrides it, and an unknown value is an error. With `vertex` the model ids stay the same and the client calls Vertex AI's global endpoint.
+- `gemini_client(vertex)` builds the google-genai client for both routes: `VERTEX_API_KEY` (a Google Cloud API key bound to a service account), or without one the gcloud login for `GOOGLE_CLOUD_PROJECT`. The LLM client and the speech-to-text fallback both use it, so the voice fallback follows `llm.via` too.
+- Who answered: the label reads "gemini-3.8-flash · Google · on Vertex AI", and each call records "gemini-3.8-flash on Vertex AI" (the page's "Answered by" and the results' `answered_by` column). Vertex AI calls get their own cache entries.
+- `evaluation.prices_per_million` gains `gemini-3.5-flash-lite` (0.30 / 2.50; it counted as $0 before); the Gemini prices are the same on Vertex AI's global endpoint.
+- `.env.example` lists `VERTEX_API_KEY`; the README says how to make the key; `eval/PREREG.md` says where the Gemini models run.
+
+**Not run for real yet:** needs `VERTEX_API_KEY` in `.env`. Then `AGENTIC_LLM=primary uv run python -m src --demo` is the smoke check.
+
+**Files:** `src/llm.py`, `src/voice.py`, `config.yaml`, `.env.example`, `README.md`, `eval/PREREG.md`, `docs/decisions.md`, notebooks 00 and 09; tests in `tests/test_llm.py` and `tests/test_voice.py`. **Tests:** 183 passing (offline), ruff clean, notebooks match `src/`.
 
 ### 2026-11-29 · Who answered, and "Charizard X"
 

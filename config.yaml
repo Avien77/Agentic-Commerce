@@ -18,8 +18,11 @@ models:
 llm:
   active: primary          # key under `models:` the agents use. Env AGENTIC_LLM overrides it.
   fallback: primary_free_tier   # used when the active model's quota runs out (429 after retries)
-  via: direct              # direct | openrouter: openrouter sends the Gemini models through OpenRouter
-                           # (one key and balance for every model). Env AGENTIC_VIA overrides it.
+  via: vertex              # where the Gemini models run; env AGENTIC_VIA overrides it.
+                           #   direct: AI Studio (GEMINI_API_KEY, its prepaid balance)
+                           #   vertex: Google Cloud's Vertex AI (VERTEX_API_KEY), billed to the Cloud
+                           #           billing account, so Cloud credits pay for it; same models
+                           #   openrouter: OpenRouter (one key and balance for every model)
                            # Groq models stay on Groq either way.
   max_retries: 3           # retries on rate limits, with exponential backoff
   cache_dir: .cache/llm    # every response is cached on disk, so re-runs are free
@@ -168,6 +171,9 @@ buyer:                       # where the buyer is, for pickup distances
 tcgdex:
   base_url: https://api.tcgdex.net/v2/en
   timeout_s: 15
+  price_max_age_hours: 24    # a live search fetches a card's price again when the cached one is
+                             # older (TCGplayer updates its market prices about daily). The
+                             # benchmark's prices (eval/data) are frozen and never fetched.
   set_aliases:               # set names the LLM uses that TCGdex spells differently
     scarlet & violet black star promos: svp
     scarlet and violet black star promos: svp
@@ -251,6 +257,7 @@ ui:                          # the local web page (notebook 10): python -m src -
   open_browser: true         # open a tab at startup (--no-browser to skip)
   max_rows: 25               # listings shown per search, best first
   card_cache: .cache/cards   # rarity, picture and TCGplayer product id per card (TCGdex), fetched once
+  market_printings: 3        # printings in the market-value line above the listings
 
 evaluation:                  # the benchmark and the ablation runner (notebook 08)
   benchmark_dir: eval/data   # pool.json, prices.json, queries.json, memory_scripts.json
@@ -270,7 +277,10 @@ evaluation:                  # the benchmark and the ablation runner (notebook 0
     plan_scoring:    {scoring: plan, description: "Plan v2's 3-part utility instead of the 5-part score"}
   prices_per_million:        # USD per 1M tokens [input, output], checked 2026-11-26; unknown models count as $0
     gemini-3.8-flash: [0.75, 3.75]        # introductory until 2026-12-31; $1.50 / $7.50 from 2027-01-01
+    gemini-3.5-flash-lite: [0.30, 2.50]   # the quota fallback (no free tier on Vertex AI)
     gemini-3.1-pro-preview: [2.00, 12.00] # up to 200k tokens of context
+    # The Gemini prices are the same on AI Studio and on Vertex AI's global endpoint (checked
+    # 2026-11-30). Vertex AI needs no top-up: it bills the Cloud account, credits first.
     openai/gpt-oss-20b: [0.075, 0.30]     # Groq
     openai/gpt-oss-120b: [0.15, 0.60]     # Groq (the judge)
     # OpenRouter, checked 2026-11-29 on the pinned hosts. A run records the cost OpenRouter reports

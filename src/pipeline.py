@@ -10,6 +10,7 @@ import json
 import math
 import re
 import time
+from calendar import timegm
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -565,9 +566,25 @@ class TCGdex:
             "set_name": (card.get("set") or {}).get("name"),
             "variants": {k: v for k, v in variants.items() if v},
             "currency": tcg.get("unit", "USD"),
-            "updated": tcg.get("updated"),
+            "updated": tcg.get("updated"),  # when TCGplayer last updated the price
             "source": "tcgdex/tcgplayer",
+            "fetched": time.strftime(FETCHED_FORMAT, time.gmtime()),  # when we asked TCGdex
         }
+
+
+FETCHED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def is_fresh(entry: dict, max_age_h: float | None) -> bool:
+    """A cached price is current if we fetched it within `max_age_h` hours (None: any cached
+    price is). Prices cached before 2026-11-30 have no fetch time, so they count as old."""
+    if max_age_h is None:
+        return True
+    try:
+        fetched = timegm(time.strptime(entry.get("fetched") or "", FETCHED_FORMAT))
+    except ValueError:
+        return False
+    return time.time() - fetched <= max_age_h * 3600
 
 
 SERIES_PREFIX = re.compile(
@@ -624,9 +641,9 @@ def card_names_match(ours: str, theirs: str) -> bool:
 
 
 class PriceBook:
-    """Market prices for listings: resolves set ids and fetches missing cards from TCGdex.
-    Prices are cached in data/prices.json and the set list in data/tcgdex_sets.json, so each
-    card is fetched only once."""
+    """Market prices for listings: resolves set ids and fetches cards from TCGdex. Prices are
+    cached in data/prices.json and the set list in data/tcgdex_sets.json. A live search
+    fetches a card again when its cached price is older than `tcgdex.price_max_age_hours`."""
 
     def __init__(
         self, config: dict[str, Any], prices: dict[str, dict], client: TCGdex | None = None
@@ -717,24 +734,60 @@ class PriceBook:
                     x.confidence = min(x.confidence, self.mismatch_conf)
         return fixed, bad
 
-    def ensure_prices(self, listings: list[CardListing], pause_s: float = 0.2) -> list[str]:
-        """Fetch prices for cards not cached yet. Returns card keys with no TCGplayer price."""
-        missing = []
-        for key in sorted({x.card_key for x in listings if x.card_key}):
-            if key in self.prices:
-                continue
-            set_id, _, number = key.rpartition("-")
-            try:
-                card = self.client.card(set_id, number)
-            except httpx.HTTPError:
-                card = None
-            entry = TCGdex.price_entry(card) if card else None
-            if entry and entry["variants"]:
-                self.prices[key] = entry
-            else:
-                missing.append(key)
-            time.sleep(pause_s)  # be polite to a free API
-        return missing
+    def ensure_prices(
+        self, listings: list[CardListing], pause_s: float = 0.2, max_age_h: float | None = None
+    ) -> list[str]:
+        """Fetch prices for cards not cached yet, and (with `max_age_h`) for cards whose cached
+        price is older than that. Returns card keys with no TCGplayer price."""
+        keys = sorted({x.card_key for x in listings if x.card_key})
+        return [k for k in keys if not self.fetch(k, max_age_h, pause_s)]
+
+    def fetch(self, key: str, max_age_h: float | None = None, pause_s: float = 0.0) -> bool:
+        """Make sure card `key` ("base1-10") has a price, asking TCGdex if it isn't cached or
+        is older than `max_age_h` hours. If TCGdex fails, an older cached price stays. False if
+        there is no price at all."""
+        old = self.prices.get(key)
+        if old and is_fresh(old, max_age_h):
+            return True
+        set_id, _, number = key.rpartition("-")
+        try:
+            card = self.client.card(set_id, number)
+        except httpx.HTTPError:
+            card = None
+        entry = TCGdex.price_entry(card) if card else None
+        time.sleep(pause_s)  # be polite to a free API
+        if entry and entry["variants"]:
+            self.prices[key] = entry
+            return True
+        return bool(old)
+
+    def lookup(
+        self, card_name: str, set_ref: str | None, max_age_h: float | None = None, limit: int = 3
+    ) -> list[str]:
+        """The printings of a card asked for by name and set ("Mewtwo", "Base Set" or "base1"),
+        priced from TCGdex now (or within `max_age_h` hours): card keys of the cards in that set
+        with a matching name, exact name first. Without a set, [] (too many printings)."""
+        if not card_name or not set_ref:
+            return []
+        sets = self.sets()
+        set_id = set_ref if set_ref in {s["id"] for s in sets} else None
+        set_id = set_id or resolve_set(set_ref, sets, self.aliases)
+        if not set_id:
+            return []
+        try:
+            cards = self.client.set_cards(set_id)
+        except httpx.HTTPError:
+            return []
+        hits = [c for c in cards if card_names_match(card_name, c.get("name") or "")]
+        hits.sort(key=lambda c: (c.get("name") or "").casefold() != card_name.casefold())
+        keys = []
+        for c in hits:
+            key = f"{set_id}-{c.get('localId')}"
+            if self.fetch(key, max_age_h):
+                keys.append(key)
+            if len(keys) == limit:
+                break
+        return keys
 
     def save(self) -> None:
         out = {k: v for k, v in self.prices.items() if k != "_meta"}

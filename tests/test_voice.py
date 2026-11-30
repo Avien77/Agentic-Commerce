@@ -156,6 +156,28 @@ def test_transcriber_uses_groq_then_gemini_then_gives_up(cfg):
         Transcriber(cfg, groq=groq(groq_down), gemini=gemini("")).transcribe(rec)
 
 
+def test_gemini_transcription_follows_llm_via(cfg, monkeypatch):
+    """With llm.via: vertex the speech fallback runs on Vertex AI too, on the Cloud credit."""
+    clients = []
+
+    def client(vertex=False):
+        clients.append(vertex)
+        reply = SimpleNamespace(text="Mew ex under $30")
+        return SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: reply))
+
+    def groq_down(**kw):
+        raise RuntimeError("groq down")
+
+    groq = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=groq_down)))
+    monkeypatch.setattr("src.voice.gemini_client", client)
+    monkeypatch.delenv("AGENTIC_VIA", raising=False)
+    cfg["llm"]["via"] = "vertex"
+    assert Transcriber(cfg, groq=groq).transcribe(spoken())[1] == "gemini"
+    cfg["llm"]["via"] = "direct"
+    assert Transcriber(cfg, groq=groq).transcribe(spoken())[1] == "gemini"
+    assert clients == [True, False]
+
+
 def test_vocabulary_prompt_lists_each_name_once_within_the_limit():
     assert vocabulary_prompt(["Mewtwo", "Base Set", "mewtwo", ""], 100) == (
         "Pokémon cards: Mewtwo, Base Set"

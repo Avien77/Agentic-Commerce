@@ -258,6 +258,8 @@ details.cut summary { cursor: pointer; color: var(--muted); font-size: 15px; }
 .empty b { color: var(--ink); }
 .check { background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; max-width: 640px; }
 .check .num.big { font-size: 34px; font-weight: 700; }
+.check.market { max-width: 760px; }
+.market-one + .market-one { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
 
 .fresh { animation: arrive 0.5s ease-out; }
 @keyframes arrive { from { opacity: 0; transform: translateY(6px); } }
@@ -913,6 +915,30 @@ function funnelView(fun) {
     `The search took ${live.seconds} s${scraping}.`) : null;
   return h("div", {}, grid, dropped, time);
 }
+// TCGplayer's variant keys as words: "reverseHolofoil" -> "reverse holofoil"
+const variantWords = (v) => (v ? v.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase() : "");
+function marketPrinting(p) {
+  const when = [p.updated ? `TCGplayer updated it ${shortDate(p.updated)}` : null,
+    p.fetched ? `checked ${shortDate(p.fetched)}` : null].filter(Boolean).join("; ");
+  const others = Object.entries(p.others || {});
+  return h("div", { class: "market-one" },
+    h("p", { class: "muted", style: "margin:0" },
+      `${p.card}${p.set ? `, ${p.set}` : ""}${p.number ? ` #${p.number}` : ""}${p.variant ? `, ${variantWords(p.variant)}` : ""}`,
+      p.listings ? ` (${p.listings} matching listing${p.listings === 1 ? "" : "s"})` : ""),
+    h("p", { style: "margin:6px 0" }, h("span", { class: "num big" }, money(p.price)), " near mint",
+      p.for_condition ? [", ", h("span", { class: "num" }, money(p.for_condition)), ` ${condWords(p.condition)}`] : null),
+    others.length ? h("p", { class: "muted", style: "margin:0" },
+      `Other versions: ${others.map(([k, v]) => `${variantWords(k)} ${money(v)}`).join(", ")}`) : null,
+    h("p", { class: "muted", style: "margin:4px 0 0" },
+      `${p.source}.${when ? ` ${when[0].toUpperCase()}${when.slice(1)}.` : ""} `,
+      outLink(p.url, "See it on TCGplayer")));
+}
+function marketLine(m) {
+  const many = m.printings.length > 1;
+  return h("section", {}, h("h2", {}, many ? "Market value by printing" : "Market value"),
+    h("div", { class: "check market" }, m.printings.map(marketPrinting),
+      many ? h("p", { class: "muted", style: "margin:12px 0 0" }, "Each listing is compared with the price of its own printing.") : null));
+}
 function priceCheck(pc) {
   if (!pc.found) return h("p", { class: "empty" }, `No market price found for ${pc.card || "that card"}.`);
   return h("div", { class: "check fresh" },
@@ -938,6 +964,7 @@ function renderResults(fresh) {
     s.ranked_total ? `${s.ranked_total} listing${s.ranked_total === 1 ? "" : "s"} passed the budget and safety rules` : "Nothing passed the budget and safety rules",
     s.rejected_total ? `, ${s.rejected_total} didn't.` : ".",
     s.data_source === "samples" ? " These are sample listings with made-up prices." : ""));
+  if (s.market) kids.push(marketLine(s.market));
   if (s.price_check) kids.push(priceCheck(s.price_check));
   if (!s.price_check || s.listings.length) {
     kids.push(h("section", {}, h("h2", {}, "How the search narrowed down"), funnelView(s.funnel)));

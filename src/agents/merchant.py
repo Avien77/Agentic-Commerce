@@ -20,6 +20,7 @@ from src.pipeline import (
     MarketplaceScraper,
     PriceBook,
     ReplayScraper,
+    SourceError,
     anon_id,
     anonymize,
     between,
@@ -274,6 +275,22 @@ def live_term(q: ParsedQuery, config: dict[str, Any] | None = None) -> str:
     return " ".join(p for p in parts if p).lower()
 
 
+def requested_prices(
+    pricebook: PriceBook, q: ParsedQuery, config: dict[str, Any], data: MarketData
+) -> list[str]:
+    """The card asked for, priced on TCGdex now (or within `tcgdex.price_max_age_hours`), for
+    the page's market-value line, and every price the book holds added to the pool. Card keys;
+    [] if the request names no set or TCGdex can't say."""
+    try:
+        keys = pricebook.lookup(q.card_name or "", q.set_code,
+                                config["tcgdex"].get("price_max_age_hours"))  # fmt: skip
+    except SourceError:
+        keys = []
+    pricebook.save()
+    data.prices.update({k: v for k, v in pricebook.prices.items() if k != "_meta"})
+    return keys
+
+
 def live_refresh(
     data: MarketData,
     q: ParsedQuery,
@@ -284,8 +301,10 @@ def live_refresh(
     log=None,
 ) -> tuple[list[CardListing], dict[str, Any]]:
     """Scrape Marketplace for this card (`merchant.live_limit` listings), identify, check and
-    price them, and add them to the pool and to data/live_listings.json. Returns the fresh
-    in-scope listings (the ones this request picks from) and a short summary.
+    price them (TCGdex prices older than `tcgdex.price_max_age_hours` are fetched again), and
+    add them to the pool and to data/live_listings.json. Returns the fresh in-scope listings
+    (the ones this request picks from) and a short summary; its `market_keys` are the asked-for
+    card's printings, priced on TCGdex for this request.
 
     The summary's `links` (listing id -> Facebook listing page) are for the web page
     (notebook 10): they stay in this run's memory and are never written to a file."""
@@ -301,17 +320,18 @@ def live_refresh(
     progress("scraped", count=len(items), usable=len(rows))
     if not rows:
         summary["kept"] = 0
+        summary["market_keys"] = requested_prices(pricebook, q, config, data)
         return [], summary
     fresh, dropped, stats = identify_listings(config, llm, rows, log=log, card_name=q.card_name)
     progress("identified", kept=len(fresh))
     summary["dropped"], summary["identify"] = dropped, stats
     summary["unresolved_sets"] = pricebook.resolve_sets(fresh)
-    summary["unpriced"] = pricebook.ensure_prices(fresh)
+    max_age = config["tcgdex"].get("price_max_age_hours")
+    summary["unpriced"] = pricebook.ensure_prices(fresh, max_age_h=max_age)
     summary["set_fixed"], summary["name_mismatch"] = pricebook.verify_cards(fresh)
-    pricebook.save()
+    summary["market_keys"] = requested_prices(pricebook, q, config, data)
     known = {x.listing_id for x in data.listings}
     data.listings.extend(x for x in fresh if x.listing_id not in known)
-    data.prices.update({k: v for k, v in pricebook.prices.items() if k != "_meta"})
     p = repo_path(m["live_listings"])
     old = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
     old_ids = {x["listing_id"] for x in old}
