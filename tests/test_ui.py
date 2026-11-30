@@ -87,6 +87,10 @@ def test_a_search_shows_each_listing_with_its_market_value_and_seller(ui_cfg, ll
     assert spoken[: 1 + ui_cfg["response"]["max_alternatives"]] == [True] * 3
     assert res["query"]["card_name"] == "Charizard" and "Charizard" in res["query"]["text"]
     assert res["funnel"]["steps"][0]["label"] == "All sample listings"
+    market = res["market"]["printings"][0]  # the market-value line above the listings
+    assert market["card"] == "Charizard" and market["price"] == top["market"]["price"]
+    assert market["source"].startswith("Sample price")  # never passed off as real
+    assert market["listings"] > 0 and market["url"] == "https://www.tcgplayer.com/product/42"
     end = last(board, "turn")
     assert end["phase"] == "end" and end["state"] == "DONE" and not board.busy
     assert end["answered"] == ["rules (offline)"]  # who answered this turn's LLM calls
@@ -114,6 +118,9 @@ def test_a_live_search_links_each_listing_and_shows_the_funnel(ui_cfg, llm, data
     assert all(r["url"].startswith("https://www.facebook.com/marketplace/item/")
                for r in res["listings"])  # fmt: skip
     assert res["listings"][0]["market"]["source"] == "TCGplayer market price, via TCGdex"
+    market = res["market"]["printings"]
+    assert [(m["card"], m["number"], m["price"]) for m in market] == [("Charizard", "4", 400.0)]
+    assert market[0]["source"] == "TCGplayer market price, via TCGdex" and market[0]["fetched"]
     steps = {s["label"]: s["count"] for s in res["funnel"]["steps"]}
     assert steps["Scraped from Marketplace"] == 28 and steps["Single cards identified"] > 0
     assert "links" not in res["funnel"]["live"]
@@ -149,6 +156,14 @@ def test_nothing_fits_still_shows_the_search(ui_cfg, llm, data, memory):
     res = last(board, "results")
     assert res["listings"] == [] and res["rejected_total"] > 0
     assert all(r["rejection_reason"] for r in res["rejected"])
+
+
+def test_a_price_check_has_no_market_line_of_its_own(ui_cfg, llm, data, memory):
+    """A price question already shows the market value in its own box."""
+    app = build_graph(ui_cfg, memory=memory, llm=llm, data=data)
+    _, state = ChatSession(app, "ui", ui_cfg, llm=llm).send("Is $45 fair for a Base Set Mewtwo?")
+    assert state["parsed_query"].is_consultative
+    assert results(state, data, ui_cfg, None, TODAY)["market"] is None
 
 
 def test_results_need_no_card_details(ui_cfg, llm, data, memory):

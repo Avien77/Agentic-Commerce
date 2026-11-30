@@ -36,10 +36,17 @@ out of date with its notebook. Full details: [`BUILD_LOG.md`](BUILD_LOG.md).
 
 ```bash
 uv sync                      # Python 3.14 + all dependencies, incl. Jupyter kernel
-cp .env.example .env         # then fill in GEMINI_API_KEY, GROQ_API_KEY, APIFY_API_TOKEN
-                             # (optional: OPENROUTER_API_KEY, for DeepSeek and Gemini on one balance)
+cp .env.example .env         # then fill in VERTEX_API_KEY, GROQ_API_KEY, APIFY_API_TOKEN
+                             # (optional: OPENROUTER_API_KEY, for DeepSeek)
 uv run pytest                # everything offline: no keys, no network
 ```
+
+Gemini runs on Google Cloud's Vertex AI (`llm.via: vertex` in `config.yaml`), billed to the
+Cloud billing account, so Cloud credits pay for it. `VERTEX_API_KEY` is a Google Cloud API key
+bound to a service account with the Agent Platform Express User role (APIs & Services →
+Credentials → Create credentials → API key → "Authenticate API calls through a service
+account"), in a project with the Agent Platform API enabled. With an AI Studio key instead, set
+`AGENTIC_VIA=direct` and fill in `GEMINI_API_KEY`.
 
 In VS Code, open a notebook and pick the `.venv` kernel. Run them in order the first time:
 

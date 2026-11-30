@@ -37,7 +37,7 @@ import numpy as np
 
 from src.config import env, load_config, repo_path
 from src.graph import ChatSession, add_live_options, build_graph, live_mode
-from src.llm import LLMError, make_llm
+from src.llm import LLMError, gemini_client, llm_via, make_llm
 from src.memory import BuyerMemory
 from src.pipeline import load_data
 from src.ui import CardDetails, LiveBoard, open_page, run_info
@@ -168,7 +168,7 @@ def ex_suffix(text: str, names: list[str] | tuple[str, ...]) -> str:
 
 class Transcriber:
     """Groq `models.stt` (whisper-large-v3-turbo). If Groq fails, Gemini `models.stt_fallback`
-    transcribes the same audio. The plan's local faster-whisper fallback has no Python 3.14
+    transcribes the same audio (on AI Studio or Vertex AI, as `llm.via` says). The plan's local faster-whisper fallback has no Python 3.14
     build for macOS, so it is not used. Clients can be passed in (the tests do).
 
     Both get a vocabulary prompt (`voice.stt_vocabulary` plus `names`, e.g. the card and set
@@ -191,6 +191,7 @@ class Transcriber:
         self.corrections = dict(v.get("stt_corrections") or {})
         self.names = [*v["stt_vocabulary"], *names]  # for ex_suffix (empty: no fixes at all)
         self._groq, self._gemini = groq, gemini
+        self.vertex = llm_via(config) == "vertex"
 
     def transcribe(self, rec: Recording) -> tuple[str, str]:
         """(transcript, "groq" or "gemini")."""
@@ -228,12 +229,7 @@ class Transcriber:
         from google.genai import types
 
         if self._gemini is None:
-            from google import genai
-
-            key = env("GEMINI_API_KEY")
-            if not key:
-                raise TranscriptionError("GEMINI_API_KEY is missing")
-            self._gemini = genai.Client(api_key=key)
+            self._gemini = gemini_client(self.vertex)
         mime = AUDIO_TYPES.get(Path(rec.filename).suffix.lower(), "audio/wav")
         result = self._gemini.models.generate_content(
             model=self.models["stt_fallback"],

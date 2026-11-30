@@ -1,0 +1,25 @@
+{
+  "about": "Live evaluation requests (src/eval_live.py). Each run says these lines in order; a read-back is answered with live_eval.confirm_reply. Budgets were set from TCGdex market prices on 2026-11-30 (TCGplayer, updated 2026-11-29). Edit before the runs, then write the final list into eval/PREREG.md.",
+  "requests": [
+    {
+      "id": "charizard_base",
+      "say": ["Base Set Charizard, lightly played or better, under $900"],
+      "why": "High value vintage card (near mint $1,022.84): the most scam bait, and played copies priced off the vintage condition curve."
+    },
+    {
+      "id": "charizard_ex_151",
+      "say": ["Charizard ex from 151 under $40"],
+      "why": "Three printings with very different prices ($7.60, $29.72 and the special illustration rare): the right printing has to be picked."
+    },
+    {
+      "id": "umbreon_vmax",
+      "say": ["Umbreon VMAX from Evolving Skies under $40"],
+      "why": "One name, a $26.11 regular card and a $2,076.70 alternate art: listings that blur the two."
+    },
+    {
+      "id": "mewtwo_base",
+      "say": ["Base Set Mewtwo under $60"],
+      "why": "Mid-range vintage card (near mint $87.50) where condition decides the fair price."
+    }
+  ]
+}

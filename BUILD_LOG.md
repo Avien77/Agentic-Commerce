@@ -1,6 +1,6 @@
 # Build log: Agentic Commerce
 
-**Last updated:** 2026-11-29 · **Branch:** `voice-ui-evaluation` · **Tests:** 177 passing · **Notebooks:** all 11 run top to bottom offline
+**Last updated:** 2026-11-30 · **Branch:** `voice-ui-evaluation` · **Tests:** 195 passing · **Notebooks:** all 11 run top to bottom offline
 
 This file records how the project is built and how it runs, what every file is for, and what changed when. Read it before touching the code.
 
@@ -52,6 +52,8 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 **Built, not run with a key yet:**
 
 - OpenRouter as a third LLM provider (`openrouter:<model id>`, e.g. `deepseek`; `AGENTIC_VIA=openrouter` moves the Gemini models there). Tested with a fake API; needs `OPENROUTER_API_KEY` with credit.
+- Gemini on Google Cloud's Vertex AI (`llm.via: vertex`, now the default), paid from the $300 Cloud credit. Tested with a fake client; needs `VERTEX_API_KEY` in `.env`. (Checked with the real key on 2026-11-30: all three Gemini models answer.)
+- The live evaluation runner (`src/eval_live.py`): tested offline on the replayed sample scrape; the live runs (about $1.24 of Apify credit per request) wait for the requests to be final in `eval/PREREG.md`.
 
 **Not built yet:**
 
@@ -72,7 +74,7 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 - Replies are about 30 words (median, gpt-oss-20b on the dev pilot), about 11 seconds spoken; they were 54 words before 2026-11-29.
 - Played vintage cards: the condition curve for Wizards-era sets (LP 0.62, MP 0.45, HP 0.34) comes from 3 price sources for Base Set and Base Set 2 Charizard; other vintage cards may differ. Fixed the too-cheap flags on honest played Base Set holos (2026-11-29).
 - The Gemini free tier runs out after a day of testing; the agents then answer with the fixed template.
-- As of 2026-11-26 the Gemini key's project is out of prepaid credit (Gemini answers 402, "Your prepayment credits are depleted"). It won't reset by itself: top up in AI Studio, or run on Groq with `AGENTIC_LLM=judge` (gpt-oss-120b). The web page currently runs that way.
+- As of 2026-11-26 the AI Studio key's project is out of prepaid credit (Gemini answers 402, "Your prepayment credits are depleted"), and the Cloud credit can't top it up. Since 2026-11-30 Gemini runs on Vertex AI instead (`llm.via: vertex`), billed to the Cloud account and its $300 credit (expires 2027-01-31; after it, the card on the account is charged). Without `VERTEX_API_KEY` yet, run on Groq with `AGENTIC_LLM=judge` (gpt-oss-120b).
 - Whisper still misspells some card names even with the vocabulary prompt ("Blast Toys", "Mewo"); the intent step has read every one correctly so far. "New X" is now corrected to "Mew ex" (`voice.stt_corrections`).
 - Scams in wording the knowledge base doesn't have: the red-flag check catches some (5 of the 9 test-split scams seen in dev pilots), not all.
 
@@ -192,6 +194,7 @@ eval/data/ (benchmark, frozen)      python -m src.evaluation run --variants ... 
 - **Statistics**: per query (averaged over repeats), 95% bootstrap intervals, each variant against `full` on the same queries (paired change, exact McNemar test), and results by query type.
 - **Scam screening** (`screen`): the Merchant's check on every benchmark listing, by split. Offline already: dev traps 100% caught, test traps 21% (new wording), honest decoys rejected 7% (dev) and 20% (test: "custom sleeve", "unofficial sleeve").
 - **Pipeline** (`src/eval_pipeline.py`): the scrape's health without labels; with hand labels, scope precision/recall, each identity field's accuracy, price coverage, time and cost per listing.
+- **Live** (`src/eval_live.py`): the whole system on fresh Marketplace listings, one scripted conversation per request in `eval/live_requests.json`. Each run's folder under `eval/results/live/` keeps the chat, every LLM call (tokens, seconds, cost, prompt and answer), each step's timing, every scraped listing in Marketplace's order with how far it got and why it stopped, its card, market price, risk, total and score, the Apify and LLM costs, and a blind sheet for people to judge the listings; `runs.csv` has a line per run.
 - **Voice** (`src/eval_voice.py`): word error rate and entity recall of Whisper on the requests spoken by 4 Edge-TTS voices (US, UK, Indian English), with and without the vocabulary prompt; spoken vs typed top picks; H5 from the voice chat's timing log; Edge-TTS time to the first sentence.
 - **Cost**: tokens are logged per call and priced from `evaluation.prices_per_million`; `--max-cost` stops a run at a cap; the model never falls back to another one during a run.
 
@@ -204,6 +207,9 @@ eval/data/ (benchmark, frozen)      python -m src.evaluation run --variants ... 
 | environment | `AGENTIC_LLM=offline` (or `primary`, `small`, `judge`, ...) | overrides `llm.active` for everything; the tests set `offline`; `judge` runs the agents on Groq's gpt-oss-120b |
 | environment | `NB_NO_EXPORT=1` | running a notebook doesn't rewrite `src/` (the tests set it) |
 | `config.yaml` | `llm.active`, `llm.fallback` | model for all agents; model used when the quota runs out |
+| `config.yaml` | `live_eval.requests`, `live_eval.results_dir`, `live_eval.apify_event_prices_usd` | the live evaluation's requests, where runs are kept, what the Marketplace actor charges per listing |
+| `config.yaml` | `tcgdex.price_max_age_hours`, `ui.market_printings` | how old a cached TCGdex price may be before a live search fetches it again (24); printings in the page's market-value line (3) |
+| `config.yaml` / environment | `llm.via` / `AGENTIC_VIA` | where the Gemini models run: `vertex` (default; Vertex AI, `VERTEX_API_KEY`, Cloud credit), `direct` (AI Studio, `GEMINI_API_KEY`), `openrouter` |
 | `config.yaml` | `data.use_samples` | samples vs the real snapshot |
 | `config.yaml` / command line | `merchant.live` / `--live` | live Marketplace search per confirmed request (costs Apify credit) |
 | `config.yaml` / command line | `merchant.live_replay` / `--replay FILE` | the live path on a saved scrape (free) |
@@ -239,6 +245,10 @@ uv run python -m src.evaluation run --variants all --split test --repeats 3 --ma
 uv run python -m src.evaluation judge eval/results/<folder>   # then stats, rating-sheet, agreement
 uv run python -m src.eval_pipeline score data/samples/sample_raw_listings.json eval/data/sample_raw_labels.csv
 uv run python -m src.eval_voice stt --split dev --limit 10   # Edge-TTS voices -> Groq Whisper
+uv run python -m src.eval_live plan                  # the live requests, their Apify cost, credit left
+uv run python -m src.eval_live run --yes             # every request live (about $1.24 of Apify credit each)
+uv run python -m src.eval_live run --only mewtwo_base --yes   # one request
+uv run python -m src.eval_live run --replay data/raw/live_<time>.json   # a saved scrape again, no Apify charge
 uv sync                              # Python 3.14 + everything (incl. ipykernel and nbmake)
 uv run pytest                        # all tests offline, incl. running every notebook
 uv run python -m src.nbexport        # export all notebooks to src/
@@ -274,7 +284,7 @@ Agentic-Commerce/
 │   ├── 05_humanizer_agent.ipynb     # → src/agents/humanizer.py
 │   ├── 06_platform_agent.ipynb      # → src/agents/platform.py
 │   ├── 07_orchestration.ipynb       # → src/graph.py
-│   ├── 08_evaluation.ipynb          # → src/benchmark.py, evaluation.py, eval_pipeline.py, eval_voice.py
+│   ├── 08_evaluation.ipynb          # → src/benchmark.py, evaluation.py, eval_pipeline.py, eval_voice.py, eval_live.py
 │   ├── 09_voice.ipynb               # → src/voice.py
 │   └── 10_interface.ipynb           # → src/ui.py
 ├── src/                             # generated from the notebooks, except where noted
@@ -286,7 +296,7 @@ Agentic-Commerce/
 │   ├── graph.py
 │   ├── voice.py
 │   ├── ui.py
-│   ├── benchmark.py  evaluation.py  eval_pipeline.py  eval_voice.py
+│   ├── benchmark.py  evaluation.py  eval_pipeline.py  eval_voice.py  eval_live.py
 │   ├── web/index.html               # hand-written: the web page
 │   ├── agents/
 │   │   ├── __init__.py              # hand-written package marker
@@ -329,7 +339,7 @@ Each notebook holds the code for its modules in `#| export` cells, explains it i
 | `notebooks/05_humanizer_agent.ipynb` | Humanizer Agent (RESPONDING): turns the result into a short spoken reply (the top pick with why, then two more with their main reason), checks every dollar amount and card name against the data, retries once, then falls back to a fixed template. | yes |
 | `notebooks/06_platform_agent.ipynb` | Platform Agent (Pablo's, extended): decides when to ask a clarifying question and asks it (CLARIFY), reads the request back before searching (CONFIRM) and reads the buyer's answer, the small-talk line, and the routers for the bounded loops. | yes |
 | `notebooks/07_orchestration.ipynb` | Wires the four agents into the LangGraph state graph, runs conversations (`ChatSession`: greeting, small talk, the request, clarify, read-back, search), and holds the terminal chat (`--live`, `--replay`) and demo. Runs all 10 sample queries and has a chat loop. | yes |
-| `notebooks/08_evaluation.ipynb` | The evaluation: the benchmark (100 synthetic listings with traps and decoys, fixed prices, 50 queries and 5 memory scripts, the answer-key oracle), the ablation runner (11 variants including a single-agent baseline), the metrics, the LLM judge and its check against human ratings, the statistics, the cost estimate and cap, the scam screening, and the scraping-pipeline and voice evaluations. Its demo runs offline. | yes |
+| `notebooks/08_evaluation.ipynb` | The evaluation: the benchmark (100 synthetic listings with traps and decoys, fixed prices, 50 queries and 5 memory scripts, the answer-key oracle), the ablation runner (11 variants including a single-agent baseline), the metrics, the LLM judge and its check against human ratings, the statistics, the cost estimate and cap, the scam screening, and the scraping-pipeline, voice and live evaluations. Its demo runs offline. | yes |
 | `notebooks/09_voice.ipynb` | The voice chat around the same `ChatSession`: the spoken greeting, push-to-talk recording, Groq Whisper speech to text (Gemini as fallback), casual lines while a live search runs ("Hold up a sec while I swim the internet for you!", progress and "still swimming" lines), a filler when EVALUATING starts, Edge-TTS replies sentence by sentence (macOS `say` as fallback) and the timing log. Its demo runs offline with stand-ins; `SPEECH = True` uses the real services. With `--ui` the web page follows the conversation. (08 is kept for the evaluation runner.) | yes |
 | `notebooks/10_interface.ipynb` | The local web page: `LiveBoard` (everything that happens in a conversation as numbered events), the listing rows the page shows (price and total, condition, rarity, market value for the condition with its source, date and TCGplayer link, the seller's city, distance, listing date and signals, the score with its parts and reasons, red flags, the listing link), card details from TCGdex (`CardDetails`), the search funnel, the web server (server-sent events) and `BrowserChat` (typed messages from the page). The microphone: `PageVoice` (transcribes the page's recordings, makes the MP3 of each line read aloud) and `Narrator` (the lines said during a spoken turn's search). Its demo runs one conversation offline and can start the server. | yes |
 
@@ -352,6 +362,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `src/benchmark.py` | The benchmark: printings, the 100 listing specs, the 50 query specs and 5 memory scripts, the oracle (`answer_key`), `build_benchmark()` (writes eval/data) and `load_benchmark()`. | notebook 08 |
 | `src/evaluation.py` | The runner: `Variant`, `MultiAgent` and `SingleAgent`, `score()` (the metrics), `run()` (results.csv, replies.jsonl, cost cap), `judge()`, `rating_sheet()`, `judge_agreement()`, `summarize()` (bootstrap intervals, McNemar, report.md), `screening()`, `estimate()`, `main()` (`python -m src.evaluation`). | notebook 08 |
 | `src/eval_pipeline.py` | The scraping pipeline's evaluation: `scrape_health()`, `label_sheet()` (the hand-check sheet), `score_pipeline()`, `main()` (`python -m src.eval_pipeline`). | notebook 08 |
+| `src/eval_live.py` | The live evaluation: `CallRecorder` (every LLM call through `LLM.on_call`: turn, step, model, tokens, seconds, cost, prompt and answer), `run_request()` (one scripted conversation on a live or replayed scrape, everything written to its own folder), `listing_records()` (each scraped item's step, reason, details, card, market price, risk and score), `apify_cost()`, `apify_balance()`, `plan()`, `main()` (`python -m src.eval_live`). | notebook 08 |
 | `src/eval_voice.py` | The voice evaluation: `wer()`, `entity_recall()`, `run_stt()` (Edge-TTS voices → Whisper, with and without the vocabulary; voice-to-voice picks), `timing_summary()` (H5), `tts_latency()`, `main()` (`python -m src.eval_voice`). | notebook 08 |
 | `src/voice.py` | `PushToTalk` (recording), `Transcriber` (Groq Whisper, Gemini fallback), `Voice` (Edge-TTS with a 3-second silence limit, local voice fallback, clip cache; `mp3()` gives the raw audio, which the web page uses), `Speaker` (playback, `busy`), `speakable()`, `sentences()`, `VoiceChat` (the greeting; one spoken turn: live-search lines, still-working thread, filler, reply, timing row), `main()` (`python -m src --voice`, `--ui` for the web page) and `synthesize_requests()` (test recordings). | notebook 09 |
 | `src/ui.py` | The web page's Python side: `LiveBoard`, `listing_row()` and `results()` (what the page shows per listing and per search), `funnel()`, `CardDetails` (rarity, picture and TCGplayer product id from TCGdex, cached), `serve()` (the local web server: the page, events, typed messages, recordings, speech), `PageVoice` and `Narrator` (the microphone and reading aloud), `BrowserChat` (typed and spoken turns), `open_page()` and `main()` (`python -m src --ui`). | notebook 10 |
@@ -382,6 +393,8 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `eval/data/queries.json` | The 50 queries: text, category, split, ground truth, scripted clarify answer, and the answer key (expected outcome, acceptable picks, bait traps, oracle scores). | tool (`build`) |
 | `eval/PREREG.md` | The pre-registration of the test-split evaluation: what is frozen, how the main model is chosen on the dev split, the metrics, H1-H5 with their tests (Holm across H1-H3), the judge check, the changes from Plan v2 and the disclosure of test listings seen while tuning. Commit it before the first test run. | yes |
 | `eval/data/memory_scripts.json` | The 5 two-turn conversations for memory, with each turn's answer key. | tool (`build`) |
+| `eval/live_requests.json` | The live evaluation's scripted requests (id, what the buyer says, why it's there), with budgets set from TCGdex prices. Edit, then register them in `eval/PREREG.md` before the live runs. | yes |
+| `eval/results/live/` | One folder per live run (`run.json`, `chat.md`, `chat.jsonl`, `llm_calls.jsonl`, `prompts.json`, `steps.jsonl`, `listings.csv`, `listings.jsonl`, `label_sheet.csv`) and `runs.csv`, a line per run. No listing links: those go to `data/raw/<run>_links.csv` (gitignored). | tool (`eval_live`) |
 | `eval/data/sample_raw_labels.csv` | Hand labels (in scope or why not; card, set, number, variant, condition) for the 28 sample raw listings, for the pipeline evaluation. | yes |
 | `data/samples/sample_queries.json` | 10 buyer requests with the expected outcome (recommend, nothing fits, price check), acceptable top picks and a scripted clarify answer. Used by the tests, notebook 07 and the demo. | yes |
 
@@ -399,16 +412,17 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `tests/test_memory.py` | Pablo's: saving and updating a profile, query history. |
 | `tests/test_orchestrator_consumer.py` | Pablo's: the routers and an end-to-end graph run with fake agents. |
 | `tests/test_platform_consumer_fixes.py` | Regression tests for the bugs fixed in review: stated persona vs saved persona, the printing question. |
-| `tests/test_pipeline_offline.py` | Anonymizing (listing signals, placeholder prices), the title pre-filter, card identification in parallel batches and the identified-card cache, `identify_listings`, scope filter, set-name lookup and aliases, printed set size, TCGdex card verification, promo numbers, the review sheet, the Apify input and response, a full `run_ingest` with fake Apify and TCGdex. |
+| `tests/test_pipeline_offline.py` | Anonymizing (listing signals, placeholder prices, why an item isn't a real listing), what the scraper keeps about its Apify run, the title pre-filter, card identification in parallel batches and the identified-card cache, `identify_listings`, scope filter, set-name lookup and aliases, printed set size, TCGdex card verification, prices fetched again when old and the card asked for looked up, promo numbers, the review sheet, the Apify input and response, a full `run_ingest` with fake Apify and TCGdex. |
 | `tests/test_merchant.py` | Search filters, red-flag matching, risk on traps and decoys, the two nodes, ablation 3 (no reflection), price check. |
 | `tests/test_humanizer.py` | The number check, the retry with the error, the template fallback (the casual wording, reasons not repeated, each alternative's warning), the "over budget by" wording. |
 | `tests/test_graph_offline.py` | The whole graph: all 10 sample queries, the clarify turn, memory across turns, price check, the AI disclosure, `python -m src`. |
 | `tests/test_dialogue.py` | The conversation: greeting and small talk, a reply to the greeting that is already a request, the read-back, corrections and their limit, clarify then read-back, price checks without one, the read-back wording, reading yes, no and corrections, the sample-data note said once. |
 | `tests/test_live_search.py` | Live search with a replayed scrape and fake TCGdex: picks only fresh listings at TCGdex prices, progress events in order, no second scrape for the same search, never the sample prices. |
 | `tests/test_voice.py` | The voice chat with fake speech services: WAV format, speech wording, the Whisper → Gemini fallback, the Edge-TTS fallback, silence limit and clip cache, the filler starting with EVALUATING and none on a clarifying question, the live-search, progress and still-working lines, the spoken greeting, silent recordings, streamed turns matching plain ones, `python -m src --voice`. |
-| `tests/test_ui.py` | The web page offline: the events of a conversation, each listing's market value, source and seller side, links and the funnel on a live search, card details fetched once and never offline, "nothing fits", one typed message at a time, a failed turn, the web server (page, events with resume, chat, voice mode refusing typing), the voice chat mirrored to the page, `python -m src --ui`; the microphone: a recording transcribed, narrated and its reply read aloud, what it refuses (off, too short, a failed transcription), each line in the voice chat's voice with fixed lines cached, the warm-up, the search lines of a spoken live search. |
+| `tests/test_ui.py` | The web page offline: the events of a conversation, the market value of the card asked for, each listing's market value, source and seller side, links and the funnel on a live search, card details fetched once and never offline, "nothing fits", one typed message at a time, a failed turn, the web server (page, events with resume, chat, voice mode refusing typing), the voice chat mirrored to the page, `python -m src --ui`; the microphone: a recording transcribed, narrated and its reply read aloud, what it refuses (off, too short, a failed transcription), each line in the voice chat's voice with fixed lines cached, the warm-up, the search lines of a spoken live search. |
+| `tests/test_eval_live.py` | The live evaluation offline (a replayed scrape, the rule-based LLM, fake TCGdex and Apify): a run keeps the chat with the scripted "yes", every LLM call with its prompt, every scraped item in order with its step and score, the picks, the costs and a blind label sheet, with no listing links; `runs.csv` gets a line per run; an unanswered question stops the run and keeps it; call cost from the bill or tokens times price; Apify cost, balance and plan; a live run needs `--yes`. |
 | `tests/test_evaluation.py` | The evaluation offline: the committed benchmark matches the code, the pool's balance and neutral ids, dates moving with today, the query mix, an answer key that never accepts a trap, the collector oracle, price-check keys, each metric, every variant running and writing the schema, memory scripts with and without memory, the cost cap, the single agent's one call, the judge with the rating sheet and agreement, the cost estimate, the scam screening, the pipeline evaluation and label sheet, the word error rate, speech to text with fake services, H5 timing, TTS latency, `python -m src.evaluation`. |
-| `tests/test_llm.py` | Model routing, the quota fallback, and that every schema sent to Gemini is one Gemini accepts. |
+| `tests/test_llm.py` | Model routing (direct, Vertex AI, OpenRouter), the quota fallback, out of credit, who answered, every call reaching `on_call` (cached ones too), and that every schema sent to Gemini is one Gemini accepts. |
 | `tests/test_notebooks.py` | Every module matches its notebook, and every notebook runs top to bottom. |
 | `tests/test_build_log.py` | Every file is listed in this log. |
 
@@ -420,7 +434,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `pyproject.toml` | Defines the project for uv: Python 3.14, runtime dependencies, dev tools (pytest, ruff, pre-commit, ipykernel, nbmake), pytest and ruff settings. Change dependencies with `uv add` / `uv remove`. | rarely |
 | `uv.lock` | The exact version of every package, so both laptops and CI install the same thing. | tool (uv) |
 | `.python-version` | Tells uv which Python to use: 3.14. | rarely |
-| `.env.example` | The names of the three keys (`GEMINI_API_KEY`, `GROQ_API_KEY`, `APIFY_API_TOKEN`); copy it to `.env` and fill them in. | rarely |
+| `.env.example` | The names of the keys (`VERTEX_API_KEY` for Gemini on Vertex AI, `GROQ_API_KEY`, `APIFY_API_TOKEN`; optional `GEMINI_API_KEY` for AI Studio and `OPENROUTER_API_KEY`); copy it to `.env` and fill them in. | rarely |
 | `.gitignore` | What git never commits: `.env`, `.venv`, caches, SQLite files, raw scrapes, `.DS_Store`, the TCGdex set cache. | rarely |
 | `.pre-commit-config.yaml` | Pablo's optional git hooks (ruff and pytest before each commit), active only after `pre-commit install`. It pins ruff 0.8.0 while the project uses 0.17.6, so update the pin before relying on it. | rarely |
 | `.github/workflows/ci.yml` | GitHub Actions: on every pull request and push to `main`, installs Python 3.14 and the locked packages, runs ruff (lint and format) and pytest, which includes running the notebooks. | rarely |
@@ -461,6 +475,54 @@ Not in git, so they don't appear on GitHub. Created as you work.
 ## Change log
 
 Newest first.
+
+### 2026-11-30 · The live evaluation runner
+
+**Why:** "Build the live evaluation runner, every live evaluation run should be captured, the chat needs to be stored, every response by the user by the llm should be stored, how much input tokens each used and how much it took ... how many listings were scraped from where, what details for all of them were collected, what score they received, how much cost it took for scraping and for llm responses."
+
+**What it does** (`src/eval_live.py`, notebook 08): each request in `eval/live_requests.json` is one scripted conversation with the whole system (a read-back gets "yes"; a clarifying question the script doesn't answer stops the run, which is still kept), searching Marketplace live or replaying a saved scrape. Fresh buyer memory per run, and no model fallback. Each run gets `eval/results/live/<time>_<request>/`:
+- `chat.md`, `chat.jsonl`: every buyer message and reply, with its time, seconds, the state it ended in, who answered, and the turn's LLM calls, input and output tokens and cost.
+- `llm_calls.jsonl`, `prompts.json`: every LLM call (turn, step, model and host, cached or not, seconds, input and output tokens, cost from the provider's bill or tokens times price, the prompt and the answer); system prompts once each, by hash.
+- `steps.jsonl`: each graph step and live-search step with its start and end time.
+- `listings.csv`, `listings.jsonl`: every scraped item in Marketplace's order: how far it got (not a real listing, title check, out of scope, didn't match the request, rejected, ranked) and why it stopped; what was kept (title, description, price, city, distance, listing date, photos, delivery); the card read from it; its market price (near mint and for its condition, source, TCGplayer's date, when fetched); risk score and signals; red-flag warning; shipping, tax, total; score and its parts; reasons; rank; whether the reply named it.
+- `run.json`: the request, the settings, the model, the git commit, each search (term, the Apify run: id, status, times, charged events, usage; the raw file; the funnel; seconds for scraping, identifying and pricing), the reply and picks, the Apify balance before and after, and totals: time, calls, tokens, LLM cost, Apify cost.
+- `label_sheet.csv`: the real listings in random order, only what a buyer sees, with blank columns for people to judge (is it this card, the card, condition, graded or lot, scam or suspicious, acceptable buy).
+- `eval/results/live/runs.csv`: one line per run. Listing links stay out of all of these (Section 14); `data/raw/<run>_links.csv` (gitignored) has them for the people labelling.
+
+A live run needs `--yes`, and stops when less than one search's cap ($1.50) of Apify credit is left. Apify's cost comes from the run's charged events times `live_eval.apify_event_prices_usd` ($0.0062 per listing plus $0.0062 for its description on the Free plan: $1.24 per 100).
+
+**Changes to make it possible:** `LLM.on_call` sees every call (cached and offline ones too); the scraper keeps a record of its last run (`run_record()`, `last_run`); `unusable_reason()` and `trace_items()` say why an item isn't a real listing; the title pre-filter and `identify_listings` can report each listing's fate; `match_reason()` says why a listing doesn't match the request (`find` uses it); the live search's summary carries `scrape`, `trace` and seconds for identifying and pricing. Nothing the agents decide changed. `PriceBook.lookup` now takes the exact card name when the set has one ("Umbreon VMAX", not "Umbreon V").
+
+**Files:** `src/eval_live.py`, `tests/test_eval_live.py`, `eval/live_requests.json` (new); `src/llm.py`, `src/pipeline.py`, `src/agents/merchant.py`, `config.yaml` (`live_eval`), notebooks 00, 02, 04 and 08; tests in `tests/test_llm.py`, `tests/test_pipeline_offline.py`. **Tests:** 195 passing (offline), ruff clean, notebooks match `src/`.
+
+### 2026-11-30 · Today's TCGdex price, and the market value above the listings
+
+**Why:** "when the user query for a certain card, the system should also look at TCGdex to check the current market value of the card, use that to sort the listings scraped and also tell the user on the web UI that the current market value of the card is $xyz on TCGdex". TCGdex was already used for each listing's market price (the scam check, the deal part of the score, each listing's market value on the page), but a cached price was never fetched again, and the page had no line for the card asked for.
+
+**What changed** (notebooks 02, 04, 10):
+- **Prices are kept current.** Each TCGdex price records when it was fetched (`fetched`, next to TCGplayer's own `updated`). A live search fetches a card's price again when the cached one is older than `tcgdex.price_max_age_hours` (24); if TCGdex fails, the older price stays. Prices cached before today have no fetch time, so the first live search refreshes them. The benchmark's prices (`eval/data/prices.json`) are frozen and never fetched.
+- **The card asked for is priced on TCGdex at search time** (`PriceBook.lookup`, `requested_prices`): the cards in the requested set with a matching name, exact name first, up to 3. It happens even when no listing matches, and the live search's summary keeps the keys (`market_keys`). Without a set in the request there are too many printings, so the line falls back to the printings among the matching listings.
+- **The page shows the market value at the top of the results** (`market_summary`): for the card asked for, its TCGplayer market price via TCGdex near mint for the asked variant, the price for the condition asked for, the other versions' prices, how many listings match it, when TCGplayer updated it and when it was fetched, and the TCGplayer link. With several printings among the matches it shows up to 3 (`ui.market_printings`) and says each listing is compared with its own. Price checks keep their own box. Sample prices say they are sample prices.
+- **The ranking is unchanged** (tuning is frozen): it already compares each listing's total with its printing's market price for its condition (the deal part, 15-45% of the score by buyer type) and treats a price far under market as a scam signal. It now does so with today's price on live searches.
+
+**Checked on the Mac:** real TCGdex lookups took 0.0-0.3 s each: Base Set Mewtwo $87.50 holofoil, Base Set Charizard $1,022.84, Base Set Pikachu $6.45, Obsidian Flames Charizard ex 3 printings ($4.21, $16.61, $86.08), all updated by TCGplayer on 2026-11-29. The page (offline, samples) showed "Market value: Charizard, Base Set #4, holofoil (5 matching listings), $380.00 near mint, Sample price (made up for testing, not a real market price), See it on TCGplayer" above the funnel, with no console errors.
+
+**Files:** `src/pipeline.py`, `src/agents/merchant.py`, `src/ui.py`, `src/web/index.html`, `config.yaml`, notebooks 02, 04 and 10; tests in `tests/test_pipeline_offline.py`, `tests/test_live_search.py`, `tests/test_ui.py`. **Tests:** 186 passing (offline, here and on the Mac), ruff clean, notebooks match `src/`.
+
+### 2026-11-30 · Gemini on Vertex AI, paid from the Google Cloud credit
+
+**Why:** "I have $300 of google cloud credits can i use them here somehow for api keys". The credit can't pay for AI Studio (the Gemini API key the project used, whose prepaid balance is empty), nor for non-Google models on Google Cloud. It does pay for the same Gemini models on Vertex AI (now part of Gemini Enterprise Agent Platform), at the same prices.
+
+**What changed** (notebooks 00, 09):
+- `llm.via` takes `vertex` (now the default in `config.yaml`), next to `direct` (AI Studio) and `openrouter`; `AGENTIC_VIA` overrides it, and an unknown value is an error. With `vertex` the model ids stay the same and the client calls Vertex AI's global endpoint.
+- `gemini_client(vertex)` builds the google-genai client for both routes: `VERTEX_API_KEY` (a Google Cloud API key bound to a service account), or without one the gcloud login for `GOOGLE_CLOUD_PROJECT`. The LLM client and the speech-to-text fallback both use it, so the voice fallback follows `llm.via` too.
+- Who answered: the label reads "gemini-3.8-flash · Google · on Vertex AI", and each call records "gemini-3.8-flash on Vertex AI" (the page's "Answered by" and the results' `answered_by` column). Vertex AI calls get their own cache entries.
+- `evaluation.prices_per_million` gains `gemini-3.5-flash-lite` (0.30 / 2.50; it counted as $0 before); the Gemini prices are the same on Vertex AI's global endpoint.
+- `.env.example` lists `VERTEX_API_KEY`; the README says how to make the key; `eval/PREREG.md` says where the Gemini models run.
+
+**Not run for real yet:** needs `VERTEX_API_KEY` in `.env`. Then `AGENTIC_LLM=primary uv run python -m src --demo` is the smoke check.
+
+**Files:** `src/llm.py`, `src/voice.py`, `config.yaml`, `.env.example`, `README.md`, `eval/PREREG.md`, `docs/decisions.md`, notebooks 00 and 09; tests in `tests/test_llm.py` and `tests/test_voice.py`. **Tests:** 183 passing (offline), ruff clean, notebooks match `src/`.
 
 ### 2026-11-29 · Who answered, and "Charizard X"
 

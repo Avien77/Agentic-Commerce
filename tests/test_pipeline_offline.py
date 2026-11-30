@@ -16,6 +16,7 @@ from src.pipeline import (
     build_listings,
     extract_cards,
     identify_listings,
+    is_fresh,
     prefilter,
     resolve_set,
     review_reasons,
@@ -85,6 +86,12 @@ class FakeTCGdex(TCGdex):
             }
         return None
 
+    def set_cards(self, set_id):
+        if set_id != "base1":
+            return []
+        return [{"id": "base1-2", "localId": "2", "name": "Blastoise"},
+                {"id": "base1-4", "localId": "4", "name": "Charizard"}]  # fmt: skip
+
 
 class FakeRun:
     default_dataset_id = "ds1"  # apify-client 3.x returns an object, not a dict
@@ -111,10 +118,43 @@ class FakeApify:
 def test_scraper_sends_actor_input_and_reads_run_object(cfg, tmp_path):
     cfg["data"]["raw_dir"] = str(tmp_path)
     fake = FakeApify(RAW[:3])
-    items = MarketplaceScraper(cfg, client=fake).search(["pokemon charizard"], 5, 0.5)
+    scraper = MarketplaceScraper(cfg, client=fake)
+    items = scraper.search(["pokemon charizard"], 5, 0.5)
     assert len(items) == 3 and list(tmp_path.glob("snapshot_*.json"))
     assert fake.run_input["startUrls"][0]["url"].startswith("https://www.facebook.com/marketplace/")
     assert fake.run_input["resultsLimit"] == 5 and float(fake.cap) == 0.5
+    run = scraper.last_run  # what the live evaluation keeps about the search
+    assert run["source"] == "apify" and run["items"] == 3 and run["terms"] == ["pokemon charizard"]
+    assert run["file"].endswith(".json") and run["id"] is None  # the fake run has no id
+
+
+def test_run_record_reads_dicts_and_run_objects():
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from src.pipeline import run_record
+
+    old = run_record({"id": "r1", "status": "SUCCEEDED", "chargedEventCounts": {"listing": 3},
+                      "usageTotalUsd": 0.01})  # fmt: skip
+    assert old["id"] == "r1" and old["charged_event_counts"] == {"listing": 3}
+    new = run_record(SimpleNamespace(id="r2", status="SUCCEEDED",
+                                     started_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
+                                     charged_event_counts={"listing": 2}))  # fmt: skip
+    assert new["started_at"] == "2026-11-30T12:00:00+00:00" and new["usage_total_usd"] is None
+
+
+def test_unusable_items_say_why():
+    from src.pipeline import trace_items, unusable_reason
+
+    assert unusable_reason({"id": "1", "listingTitle": "x", "isSold": True}) == "sold"
+    assert unusable_reason({"id": "1", "listingTitle": "x"}) == "no price"
+    assert (
+        unusable_reason({"listingTitle": "x", "listingPrice": {"amount": "5"}}) == "no title or id"
+    )
+    rows, order = trace_items(RAW, {"ingest": {"placeholder_max_price": 1.0},
+                                    "buyer": {"lat": 42.3, "lon": -83.0}})  # fmt: skip
+    assert [o["position"] for o in order] == list(range(1, len(RAW) + 1))
+    assert len(rows) == sum("dropped" not in o for o in order)
 
 
 def test_run_ingest_writes_listings_prices_and_review_sheet(cfg, llm, tmp_path):
@@ -208,6 +248,37 @@ class GymTCGdex(FakeTCGdex):
             return None
         return {"name": name, "set": {"name": set_id},
                 "pricing": {"tcgplayer": {"holofoil": {"marketPrice": 100.0}}}}  # fmt: skip
+
+
+def test_old_prices_are_fetched_again_and_kept_if_tcgdex_fails(cfg):
+    """A live search asks TCGdex again for a price cached longer ago than its max age; a fresh
+    price isn't asked for again, and if TCGdex has nothing, the older price stays."""
+    old = {"name": "Charizard", "variants": {"holofoil": 350.0}, "fetched": "2026-01-01T00:00:00Z"}
+    client = FakeTCGdex()
+    book = PriceBook(cfg, {"base1-4": dict(old), "base1-99": dict(old)}, client=client)
+    zard = CardListing(listing_id="z", raw_title="Charizard 4/102", price=300,
+                       card_name="Charizard", set_code="base1", number="4")  # fmt: skip
+    gone = zard.model_copy(update={"listing_id": "g", "number": "99"})
+    assert book.ensure_prices([zard], pause_s=0) == [] and client.asked == []  # no max age
+    assert book.ensure_prices([zard, gone], pause_s=0, max_age_h=24) == []
+    assert client.asked == ["base1-4", "base1-99"]
+    assert book.prices["base1-4"]["variants"] == {"holofoil": 400.0}  # today's price
+    assert is_fresh(book.prices["base1-4"], 24) and not is_fresh(old, 24)
+    assert book.prices["base1-99"] == old  # TCGdex had nothing: the older price stays
+    book.ensure_prices([zard], pause_s=0, max_age_h=24)
+    assert client.asked == ["base1-4", "base1-99"]  # fresh now: not asked again
+
+
+def test_lookup_prices_the_card_asked_for(cfg, tmp_path):
+    cfg["data"]["tcgdex_sets"] = str(tmp_path / "sets.json")
+    client = FakeTCGdex()
+    book = PriceBook(cfg, {}, client=client)
+    assert book.lookup("Charizard", "Base Set") == ["base1-4"]
+    assert book.prices["base1-4"]["variants"] == {"holofoil": 400.0}
+    assert book.lookup("charizard", "base1", max_age_h=24) == ["base1-4"]
+    assert client.asked == ["base1-4"]  # the second lookup used the fresh price
+    assert book.lookup("Charizard", None) == [] and book.lookup("Charizard", "No Such Set") == []
+    assert book.lookup("Pikachu", "base1") == []
 
 
 def test_verify_cards_fixes_the_set_or_drops_a_wrong_price(cfg, tmp_path):

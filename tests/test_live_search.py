@@ -66,6 +66,7 @@ def test_each_request_picks_from_its_own_fresh_listings(make_live, live_cfg, llm
     assert ranked and all(x.listing.listing_id.startswith("fb_") for x in ranked)  # not samples
     assert all(x.listing.card_name == "Charizard" for x in ranked)
     assert ranked[0].market_price == 400.0  # the TCGdex price, not the sample price
+    assert live["market_keys"] == ["base1-4"]  # the card asked for, priced on TCGdex now
     assert ranked[0].reasons  # spoken reasons for the pick
     order = [e for e in events if e[1] == "progress" or e == ("EVALUATING", "start")]
     assert order == [("searching", "progress"), ("scraped", "progress"),

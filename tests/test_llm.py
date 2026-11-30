@@ -1,12 +1,14 @@
 """The shared LLM client: model routing, the quota fallback, and schemas Gemini accepts."""
 
+from types import SimpleNamespace
+
 import pytest
 from google import genai
 from google.genai import _transformers
 
 from src.agents.consumer import IntentExtraction
 from src.agents.merchant import FlagChecks
-from src.llm import LLM, LLMError, OutOfCredit, make_llm, provider_for
+from src.llm import LLM, LLMError, OutOfCredit, gemini_client, make_llm, provider_for
 from src.pipeline import ExtractionBatch
 
 
@@ -21,10 +23,12 @@ def test_provider_and_model_choice(cfg, monkeypatch):
     assert make_llm(cfg).provider == "groq"
 
 
+@pytest.mark.parametrize("vertex", [False, True])
 @pytest.mark.parametrize("schema", [IntentExtraction, ExtractionBatch, FlagChecks])
-def test_structured_output_schemas_convert_for_gemini(schema):
-    """Gemini's schema subset has no exclusiveMinimum (Field(gt=...)) and no extra keys."""
-    api = genai.Client(api_key="not-used")._api_client
+def test_structured_output_schemas_convert_for_gemini(schema, vertex):
+    """Gemini's schema subset (AI Studio's and Vertex AI's) has no exclusiveMinimum
+    (Field(gt=...)) and no extra keys."""
+    api = genai.Client(api_key="not-used", vertexai=vertex)._api_client
     assert _transformers.t_schema(api, schema) is not None
 
 
@@ -156,6 +160,48 @@ def test_gemini_through_openrouter(cfg, monkeypatch):
     assert provider_for("openrouter:google/gemma-4-31b-it:free") == "openrouter"
 
 
+def test_gemini_on_vertex(cfg, monkeypatch):
+    """llm.via: vertex keeps the Gemini model ids and runs them on Vertex AI (billed to the Cloud
+    account, so Cloud credit pays); Groq models stay on Groq; the cache keeps the two apart."""
+    monkeypatch.setenv("AGENTIC_VIA", "vertex")
+    llm = make_llm(cfg, "primary")
+    assert llm.model == "gemini-3.8-flash" and llm.provider == "gemini" and llm.vertex
+    assert llm.fallback.vertex and llm.label == "gemini-3.8-flash · Google · on Vertex AI"
+    assert not make_llm(cfg, "small").vertex
+    direct = LLM(model="gemini-3.8-flash", cache_dir=None)
+    assert direct._key("s", "p", None) != llm._key("s", "p", None)
+    monkeypatch.setenv("AGENTIC_VIA", "vertexai")
+    with pytest.raises(LLMError, match="must be one of direct, vertex, openrouter"):
+        make_llm(cfg, "primary")
+
+
+def test_vertex_key_client_and_who_answered(cfg, monkeypatch):
+    """VERTEX_API_KEY gives a Vertex AI client; a reply is logged as answered on Vertex AI, with
+    thinking tokens counted as output."""
+    monkeypatch.setattr("src.llm.env", lambda name: {"VERTEX_API_KEY": "AQ.test"}.get(name))
+    api = gemini_client(vertex=True)._api_client
+    assert api.vertexai and "aiplatform.googleapis.com" in api._http_options.base_url
+    sent = {}
+
+    def generate_content(model, contents, config):
+        sent.update(model=model, contents=contents)
+        meta = SimpleNamespace(prompt_token_count=10, candidates_token_count=3,
+                               thoughts_token_count=2)  # fmt: skip
+        return SimpleNamespace(text="ok", parsed=None, usage_metadata=meta)
+
+    monkeypatch.setenv("AGENTIC_VIA", "vertex")
+    llm = make_llm(cfg, "primary")
+    llm._cache = None
+    llm._client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    assert llm.text(tag="ping", system="", prompt="hi") == "ok"
+    assert sent == {"model": "gemini-3.8-flash", "contents": "hi"}
+    assert llm.answered_by() == ["gemini-3.8-flash on Vertex AI"]
+    assert (llm.usage()["prompt_tokens"], llm.usage()["completion_tokens"]) == (10, 5)
+    monkeypatch.setattr("src.llm.env", lambda name: None)
+    with pytest.raises(LLMError, match="VERTEX_API_KEY is missing"):
+        gemini_client(vertex=True)
+
+
 def test_missing_openrouter_key(cfg, monkeypatch):
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     monkeypatch.setattr("src.llm.env", lambda name: None)
@@ -185,3 +231,18 @@ def test_who_answered_is_named(cfg, monkeypatch):
     llm.text(tag="ping", system="", prompt="again")
     assert llm.answered_by(mark) == ["deepseek/deepseek-v4.1-flash-1017 on DeepSeek"]
     assert llm.answered_by(llm.mark()) == []  # nothing since
+
+
+class Fixed(LLM):
+    def _with_retries(self, system, prompt, schema):
+        return "hi", (3, 1)
+
+
+def test_every_call_reaches_on_call_cached_ones_too(tmp_path):
+    """The live evaluation keeps each call through LLM.on_call."""
+    seen = []
+    llm = Fixed(model="gemini-3.8-flash", cache_dir=str(tmp_path))
+    llm.on_call = lambda log, system, prompt, out: seen.append((log.cached, log.prompt_tokens, out))
+    llm.text(tag="ping", system="s", prompt="p")
+    llm.text(tag="ping", system="s", prompt="p")
+    assert seen == [(False, 3, "hi"), (True, 0, "hi")]

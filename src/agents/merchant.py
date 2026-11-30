@@ -20,14 +20,15 @@ from src.pipeline import (
     MarketplaceScraper,
     PriceBook,
     ReplayScraper,
+    SourceError,
     anon_id,
-    anonymize,
     between,
     first,
     identify_listings,
     load_data,
     real_prices,
     set_display_name,
+    trace_items,
 )
 from src.schemas import CONDITION_ORDER, CardListing, EvaluatedListing, ParsedQuery
 from src.state import AgentState
@@ -70,23 +71,29 @@ def find(
 ) -> list[CardListing]:
     """Listings matching the request. Relaxed (the one retry) loosens the name match and
     drops the set, variant and condition filters; excluded variants always stay excluded."""
+    out = [x for x in listings if match_reason(x, q, config, relaxed) is None]
+    return out[: config["search"]["max_candidates"]]
+
+
+def match_reason(
+    item: CardListing, q: ParsedQuery, config: dict[str, Any], relaxed: bool = False
+) -> str | None:
+    """Why a listing doesn't match the request ("other card", "other set", "other variant",
+    "below the condition", "excluded variant"), or None if it does (see `find`)."""
     s = config["search"]
     threshold = s["relaxed_fuzzy_threshold"] if relaxed else s["fuzzy_threshold"]
-    out = []
-    for item in listings:
-        if not q.card_name or not name_matches(q.card_name, item.card_name, threshold):
-            continue
-        if not relaxed:
-            if q.set_code and not q.any_printing and not set_matches(q.set_code, item):
-                continue
-            if q.variant and item.variant != "unknown" and q.variant != item.variant:
-                continue
-            if not meets_condition(item.condition, q.min_condition):
-                continue
-        if item.variant in q.excluded_variants:
-            continue
-        out.append(item)
-    return out[: s["max_candidates"]]
+    if not q.card_name or not name_matches(q.card_name, item.card_name, threshold):
+        return "other card"
+    if not relaxed:
+        if q.set_code and not q.any_printing and not set_matches(q.set_code, item):
+            return "other set"
+        if q.variant and item.variant != "unknown" and q.variant != item.variant:
+            return "other variant"
+        if not meets_condition(item.condition, q.min_condition):
+            return "below the condition"
+    if item.variant in q.excluded_variants:
+        return "excluded variant"
+    return None
 
 
 def distinct_printings(
@@ -274,6 +281,22 @@ def live_term(q: ParsedQuery, config: dict[str, Any] | None = None) -> str:
     return " ".join(p for p in parts if p).lower()
 
 
+def requested_prices(
+    pricebook: PriceBook, q: ParsedQuery, config: dict[str, Any], data: MarketData
+) -> list[str]:
+    """The card asked for, priced on TCGdex now (or within `tcgdex.price_max_age_hours`), for
+    the page's market-value line, and every price the book holds added to the pool. Card keys;
+    [] if the request names no set or TCGdex can't say."""
+    try:
+        keys = pricebook.lookup(q.card_name or "", q.set_code,
+                                config["tcgdex"].get("price_max_age_hours"))  # fmt: skip
+    except SourceError:
+        keys = []
+    pricebook.save()
+    data.prices.update({k: v for k, v in pricebook.prices.items() if k != "_meta"})
+    return keys
+
+
 def live_refresh(
     data: MarketData,
     q: ParsedQuery,
@@ -284,34 +307,48 @@ def live_refresh(
     log=None,
 ) -> tuple[list[CardListing], dict[str, Any]]:
     """Scrape Marketplace for this card (`merchant.live_limit` listings), identify, check and
-    price them, and add them to the pool and to data/live_listings.json. Returns the fresh
-    in-scope listings (the ones this request picks from) and a short summary.
+    price them (TCGdex prices older than `tcgdex.price_max_age_hours` are fetched again), and
+    add them to the pool and to data/live_listings.json. Returns the fresh in-scope listings
+    (the ones this request picks from) and a short summary; its `market_keys` are the asked-for
+    card's printings, priced on TCGdex for this request.
 
     The summary's `links` (listing id -> Facebook listing page) are for the web page
-    (notebook 10): they stay in this run's memory and are never written to a file."""
+    (notebook 10): they stay in this run's memory and are never written to a file. Its `scrape`
+    is the scraper's record of the search (the Apify run, its charged events, the saved raw
+    file) and its `trace` what happened to each scraped item, for the live evaluation."""
     m = config["merchant"]
     term = live_term(q, config)
     t0 = time.perf_counter()
     items = scraper.search(
         [term], limit=m["live_limit"], max_charge_usd=m["live_max_charge_usd"], save_as="live"
     )
-    rows = [r for r in (anonymize(i, config) for i in items) if r]
-    summary: dict[str, Any] = {"term": term, "scraped": len(items), "usable": len(rows)}
+    rows, order = trace_items(items, config)
+    steps: dict[str, dict] = {}
+    summary: dict[str, Any] = {"term": term, "scraped": len(items), "usable": len(rows),
+                               "scrape": dict(getattr(scraper, "last_run", None) or {}),
+                               "trace": {"order": order, "rows": {r["listing_id"]: r for r in rows},
+                                         "steps": steps}}  # fmt: skip
     summary["scrape_s"] = round(time.perf_counter() - t0, 1)
     progress("scraped", count=len(items), usable=len(rows))
     if not rows:
         summary["kept"] = 0
+        summary["market_keys"] = requested_prices(pricebook, q, config, data)
         return [], summary
-    fresh, dropped, stats = identify_listings(config, llm, rows, log=log, card_name=q.card_name)
+    t1 = time.perf_counter()
+    fresh, dropped, stats = identify_listings(config, llm, rows, log=log, card_name=q.card_name,
+                                              trace=steps)  # fmt: skip
+    summary["identify_s"] = round(time.perf_counter() - t1, 1)
     progress("identified", kept=len(fresh))
     summary["dropped"], summary["identify"] = dropped, stats
+    t2 = time.perf_counter()
     summary["unresolved_sets"] = pricebook.resolve_sets(fresh)
-    summary["unpriced"] = pricebook.ensure_prices(fresh)
+    max_age = config["tcgdex"].get("price_max_age_hours")
+    summary["unpriced"] = pricebook.ensure_prices(fresh, max_age_h=max_age)
     summary["set_fixed"], summary["name_mismatch"] = pricebook.verify_cards(fresh)
-    pricebook.save()
+    summary["market_keys"] = requested_prices(pricebook, q, config, data)
+    summary["price_s"] = round(time.perf_counter() - t2, 1)
     known = {x.listing_id for x in data.listings}
     data.listings.extend(x for x in fresh if x.listing_id not in known)
-    data.prices.update({k: v for k, v in pricebook.prices.items() if k != "_meta"})
     p = repo_path(m["live_listings"])
     old = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
     old_ids = {x["listing_id"] for x in old}
