@@ -209,8 +209,8 @@ def test_apify_cost_balance_and_plan(cfg):
     p = plan(cfg, [{"id": "a"}, {"id": "b"}], apify_clients=[client], limit=100)
     assert p["per_search_usd"] == 1.24 and p["total_usd"] == 2.48 and p["apify"]["left_usd"] == 3.76
     ten = plan(cfg, [{"id": str(i)} for i in range(10)], apify_clients=[client, account(0.0)])
-    assert ten["listings_per_search"] == 75 and ten["total_usd"] == 9.3  # two $5 accounts
-    assert ten["apify"]["left_usd"] == 8.76 and ten["apify"]["searches_paid_for"] == 4 + 5
+    assert ten["listings_per_search"] == 65 and ten["total_usd"] == 8.06  # two $5 accounts
+    assert ten["apify"]["left_usd"] == 8.76 and ten["apify"]["searches_paid_for"] == 4 + 6
     assert [a["account"] for a in ten["apify"]["accounts"]] == [1, 2]
 
 

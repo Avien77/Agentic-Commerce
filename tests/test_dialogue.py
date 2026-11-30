@@ -48,6 +48,38 @@ def test_a_correction_is_read_back_once_more(chat):
     assert state["current_state"] == "DONE" and state["parsed_query"].budget == 300
 
 
+def test_after_the_results_a_message_naming_no_card_changes_that_search(chat):
+    """ "What about under $300?" keeps the card and set; a new card is a new request."""
+    chat.send("Base Set Charizard under $400")
+    reply, state = chat.send("yes")
+    assert state["current_state"] == "DONE"
+    reply, state = chat.send("What about under $300?")
+    assert state["current_state"] == "CONFIRM" and "a Charizard from Base Set" in reply
+    assert "$300.00" in reply
+    reply, state = chat.send("yes")
+    q = state["parsed_query"]
+    assert state["current_state"] == "DONE" and (q.card_name, q.budget) == ("Charizard", 300)
+    assert all(x.landed_cost.total <= 300 for x in state["ranked_listings"])
+    reply, state = chat.send("Show me a Base Set Mewtwo instead")
+    assert state["current_state"] == "CONFIRM" and "a Mewtwo from Base Set" in reply
+    chat.send("no")
+    chat.send("never mind")
+    reply, state = chat.send("thanks, that's all")  # says nothing a search uses: not a change
+    assert state["current_state"] != "CONFIRM" or "Charizard" not in reply
+
+
+def test_follow_on_keeps_what_the_new_message_does_not_say():
+    from src.agents.consumer import IntentExtraction, follow_on
+
+    last = ParsedQuery(card_name="Mewtwo", set_code="base1", budget=60, min_condition="LP",
+                       any_printing=False, is_consultative=True, asked_price=40)  # fmt: skip
+    q = follow_on(IntentExtraction(budget=70, min_condition="NM"), last)
+    assert (q.card_name, q.set_code, q.budget, q.min_condition) == ("Mewtwo", "base1", 70, "NM")
+    assert not q.is_consultative and q.asked_price is None  # a price check is per message
+    q = follow_on(IntentExtraction(budget=0, variant="holo"), last)
+    assert (q.budget, q.variant) == (60, "holo")  # a budget of 0 means none was said
+
+
 def test_a_plain_no_asks_what_to_change_and_the_rounds_are_bounded(chat, cfg):
     chat.send("Base Set Charizard under $400")
     reply, state = chat.send("no")

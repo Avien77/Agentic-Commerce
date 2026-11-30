@@ -204,9 +204,9 @@ search:
 merchant:
   live: false                # true: scrape Marketplace for each confirmed request and pick the
                              # best of those fresh listings (`--live`); uses the real snapshot data
-  live_limit: 75             # listings per live search: $0.93 on Apify's Free plan (5 per account)
-  live_max_charge_usd: 1.0   # hard Apify spend cap per live search (75 listings cost $0.93; under
-                             # the $1.28 an account has left before its 5th search)
+  live_limit: 65             # listings per live search: $0.81 on Apify's Free plan (6 per account)
+  live_max_charge_usd: 0.9   # hard Apify spend cap per live search (65 listings cost $0.81; under
+                             # the $0.97 an account has left before its 6th search)
   live_replay: null          # a saved raw scrape (data/raw/*.json) to use instead of Apify:
                              # the live path end to end for free (`--replay FILE`)
   live_listings: data/live_listings.json   # anonymized live results, reused next time
@@ -277,13 +277,15 @@ ui:                          # the local web page (notebook 10): python -m src -
 live_eval:                   # the live evaluation (notebook 08, src/eval_live.py)
   requests: eval/live_requests.json   # the scripted requests, one run each
   results_dir: eval/results/live      # one folder per run, and runs.csv with a line per run
-  listings_per_search: 75    # $0.93 of Apify credit each: 5 searches per $5 account, so the 10
-                             # requests fit two accounts with $0.35 to spare on each; --limit overrides
+  listings_per_search: 65    # $0.81 of Apify credit each: 6 searches per $5 account, so the 10
+                             # tests' searches fit two accounts with 2 to spare; --limit overrides
   use_cache: false           # false: no LLM or card-reading cache, so each call's time and cost is real
   max_turns: 6               # buyer messages per run at most
   confirm_reply: "yes"       # said to a read-back the script doesn't answer
   labelers: [gaurav, pablo]  # one label sheet per person per run (docs/labeling.md)
   labels_dir: data/raw/labels   # gitignored: the sheets have the listing links
+  voice_tests: eval/voice_tests.json   # the spoken tests (`--ui --live --record --voice-test`)
+  voice_audio_dir: data/raw/voice      # gitignored: each spoken turn's audio, per run
 
 evaluation:                  # the benchmark and the ablation runner (notebook 08)
   benchmark_dir: eval/data   # pool.json, prices.json, queries.json, memory_scripts.json

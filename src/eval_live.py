@@ -70,7 +70,7 @@ from src.schemas import CardListing, EvaluatedListing
 from src.tools.prices import condition_adjusted
 
 LISTING_COLUMNS = [
-    "position", "listing_id", "step", "why", "raw_title", "raw_description", "price",
+    "search", "position", "listing_id", "step", "why", "raw_title", "raw_description", "price",
     "location_city", "distance_miles", "listed_at", "photo_count", "delivery_type",
     "public_meetup", "pending", "card_name", "set_name", "set_code", "number", "variant",
     "condition", "graded", "language", "is_lot", "confidence", "market_price",
@@ -359,10 +359,20 @@ def chat_markdown(run: dict[str, Any], chat: list[dict]) -> str:
     lines = [f"# Live run {run['run']}: {run['request']['id']}", "", head, ""]
     for m in chat:
         who = "Buyer" if m["role"] == "buyer" else "Assistant"
-        meta = "" if m["role"] == "buyer" else (
-            f"  \n<sub>{m['seconds']} s · ended in {m['state']} · {m['llm_calls']} LLM calls, "
-            f"{m['input_tokens']:,} in / {m['output_tokens']:,} out, ${m['llm_cost_usd']:.4f}"
-            f"{' · ' + ', '.join(m['answered_by']) if m.get('answered_by') else ''}</sub>")  # fmt: skip
+        if m["role"] == "buyer":
+            line, voice = m.get("line") or {}, m.get("voice") or {}
+            meta = "".join([
+                f"  \n<sub>line {line['n']}: “{line['say']}”</sub>" if line else "",
+                f"  \n<sub>spoken, heard by {voice.get('stt')} in {voice.get('stt_s')} s</sub>"
+                if voice else "",
+            ])  # fmt: skip
+        elif "seconds" in m:  # a reply (not the greeting)
+            meta = (f"  \n<sub>{m['seconds']} s · ended in {m['state']} · {m['llm_calls']} LLM "
+                    f"calls, {m['input_tokens']:,} in / {m['output_tokens']:,} out, "
+                    f"${m['llm_cost_usd']:.4f}"
+                    f"{' · ' + ', '.join(m['answered_by']) if m.get('answered_by') else ''}</sub>")  # fmt: skip
+        else:
+            meta = ""
         lines += [f"**{who}:** {m['text']}{meta}", ""]
     return "\n".join(lines)
 
@@ -410,6 +420,7 @@ class LiveRecorder:
     def _reset(self) -> None:
         self.calls.calls, self.calls.prompts = [], {}
         self.messages: list[dict] = []
+        self.audio: dict[int, tuple[bytes, str]] = {}  # spoken turns: (audio, file extension)
         self.steps: list[dict] = []
         self.searches: list[dict] = []
         self.turn, self._t0, self._mark = 0, 0.0, None
@@ -429,6 +440,22 @@ class LiveRecorder:
         self._t0, self._mark = time.perf_counter(), self.model.mark()
         self.messages.append({"turn": self.turn, "role": "buyer", "text": text, "via": via,
                               "scripted": scripted, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
+
+    def annotate(self, turn: int | None = None, **info: Any) -> None:
+        """Add to a buyer message (the last one, or turn `turn`): for a spoken test, the line
+        meant, how it was heard, what was understood and the page's timings."""
+        for m in reversed(self.messages):
+            if m["role"] == "buyer" and (turn is None or m["turn"] == turn):
+                m.update(jsonable(info))
+                return
+
+    def attach_audio(self, audio: bytes, ext: str) -> None:
+        self.audio[self.turn] = (audio, ext)
+
+    def last_spoken_turn(self) -> int | None:
+        """The last spoken turn that has no page timings yet."""
+        return next((m["turn"] for m in reversed(self.messages) if m["role"] == "buyer"
+                     and m.get("via") == "voice" and "page" not in m), None)  # fmt: skip
 
     def on_task(self, name: str, phase: str, info: dict | None = None) -> None:
         self.steps.append({"turn": self.turn, "step": name, "phase": phase,
@@ -452,12 +479,20 @@ class LiveRecorder:
                               "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
 
     def request(self, reqs: list[dict] | None = None) -> dict:
-        """The registered request this run's first buyer message is, or one named after it."""
+        """The registered request of this run: its first buyer message word for word, or its
+        first search's card and set (spoken requests are never word for word). Otherwise one
+        named after the search, or the first message."""
         first_said = next((m["text"] for m in self.messages if m["role"] == "buyer"), "")
         found = match_request(first_said, reqs or [])
+        q = self.searches[0].get("parsed_query") if self.searches else None
+        if found is None and q is not None and q.card_name:
+            from src.eval_spoken import request_for_query
+
+            found = request_for_query(q, self.cfg, reqs or [])
         if found:
             return found
-        slug = re.sub(r"[^a-z0-9]+", "_", first_said.lower()).strip("_")[:40] or "chat"
+        named = f"{q.card_name} {q.set_code or ''}" if q is not None and q.card_name else first_said
+        slug = re.sub(r"[^a-z0-9]+", "_", named.lower()).strip("_")[:40] or "chat"
         return {"id": f"{self.via}_{slug}", "say": [first_said], "registered": False}
 
     def save(self, req: dict | None = None, outcome: str = "done") -> Path:
@@ -473,13 +508,14 @@ class LiveRecorder:
         out = self.root / run_id
         out.mkdir(parents=True)
         listings, search_info = [], []
-        for st in self.searches:
+        for n, st in enumerate(self.searches, 1):  # the first is the one people label
             live = st["live_search"]
-            recs = listing_records(st, pool, cfg)
+            recs = [{"search": n, **r} for r in listing_records(st, pool, cfg)]
             listings += recs
             request_text = " / ".join(req["say"])
-            sheets = write_sheets(run_id, label_rows(recs, run_id, request_text, raw_links(live)),
-                                  live.get("term") or "", cfg)  # fmt: skip
+            sheets = (write_sheets(run_id, label_rows(recs, run_id, request_text, raw_links(live)),
+                                   live.get("term") or "", cfg)
+                      if n == 1 else None)  # fmt: skip
             search_info.append({
                 "term": live.get("term"), "query": jsonable(st.get("parsed_query")),
                 "scrape": dict(live.get("scrape") or {}),
@@ -510,6 +546,11 @@ class LiveRecorder:
         apify_usd = round(sum(s["apify_cost"]["usd"] for s in search_info), 4)
         top = next((r for r in listings if r.get("rank") == 1), None)
         mode = "replay" if self.replay else "live"
+        voice = None
+        if any(m["role"] == "buyer" and ("line" in m or "voice" in m) for m in self.messages):
+            from src.eval_spoken import write_voice  # a spoken test
+
+            voice = write_voice(out, run_id, self.messages, self.audio, cfg)
         run = {
             "run": run_id, "started": self.started, "mode": mode, "via": self.via,
             "replay_file": str(self.replay) if self.replay else None, "request": req,
@@ -523,6 +564,7 @@ class LiveRecorder:
                        "apify_cost_usd": apify_usd,
                        "total_cost_usd": round(t["llm_cost_usd"] + apify_usd, 4)},
             "llm_by_step": by_step(self.calls.calls),
+            "voice": voice,
         }  # fmt: skip
         (out / "run.json").write_text(json.dumps(jsonable(run), indent=1, ensure_ascii=False),
                                       encoding="utf-8")  # fmt: skip
@@ -843,10 +885,11 @@ def score_run(run_dir: str | Path, config: dict[str, Any]) -> dict[str, Any]:
     out = Path(run_dir)
     run = json.loads((out / "run.json").read_text(encoding="utf-8"))
     listings = [json.loads(x) for x in (out / "listings.jsonl").read_text().splitlines()]
+    listings = [r for r in listings if r.get("search", 1) == 1]  # the labelled search
     labels = read_labels(run["run"], config)
     truth, disputed = consensus(labels)
     real = [r for r in listings if r.get("step") != "not a real listing"]
-    search = run["searches"][-1] if run["searches"] else {}
+    search = run["searches"][0] if run["searches"] else {}
     card = (search.get("query") or {}).get("card_name") or ""
     ranked = sorted((r for r in listings if r.get("rank")), key=lambda r: r["rank"])
     named = [r["listing_id"] for r in ranked if r.get("named_in_reply")]
@@ -888,6 +931,10 @@ def score_run(run_dir: str | Path, config: dict[str, Any]) -> dict[str, Any]:
         "time_s": run["totals"]["seconds"], "llm_cost_usd": run["totals"]["llm_cost_usd"],
         "apify_cost_usd": run["totals"]["apify_cost_usd"],
     }  # fmt: skip
+    if run.get("voice"):  # a spoken test: hearing, understanding, the changes, the waits
+        from src.eval_spoken import score_voice
+
+        result["voice"] = score_voice(out, run, config)
     for person, rows in labels.items():  # the labels, without the links
         write_csv(out / f"labels_{person}.csv", [{"listing_id": k, **v} for k, v in rows.items()],
                   ["listing_id", *JUDGED])  # fmt: skip
@@ -938,6 +985,10 @@ def score_markdown(scores: list[dict[str, Any]]) -> str:
             lines += [f"- {d['listing_id']} · {d['question']}: " +
                       ", ".join(f"{k} {v}" for k, v in d.items()
                                 if k not in ("listing_id", "question")) for d in s["disputed"]]  # fmt: skip
+    if any(s.get("voice") for s in scores):
+        from src.eval_spoken import voice_markdown
+
+        lines += ["", voice_markdown(scores).rstrip("\n")]
     return "\n".join(lines) + "\n"
 
 

@@ -404,6 +404,10 @@ MIC_TYPES = {"audio/webm": ".webm", "audio/ogg": ".ogg", "audio/mp4": ".mp4",
              "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/x-wav": ".wav"}  # fmt: skip
 
 
+def audio_ext(mime: str) -> str:
+    return MIC_TYPES.get(mime.split(";")[0].strip().lower(), ".webm")
+
+
 class PageVoice:
     """The page's microphone and voice. What the browser recorded is transcribed like the
     voice chat's recordings (Groq Whisper, then Gemini, with the card-name vocabulary); each
@@ -426,13 +430,15 @@ class PageVoice:
         self.min_seconds, self.silence = float(v["min_seconds"]), float(v["silence_peak"])
         self.fixed = [*v["search_lines"], *v["progress_lines"].values(), *v["still_lines"],
                       *v["fillers"]]  # fmt: skip
+        self.last_service: str | None = None  # "groq" or "gemini": who made the last transcript
 
     def transcribe(self, audio: bytes, mime: str) -> str:
         """The transcript; raises TranscriptionError when no service could make it out."""
         from src.voice import Recording
 
-        ext = MIC_TYPES.get(mime.split(";")[0].strip().lower(), ".webm")
-        return self.transcriber.transcribe(Recording(audio, f"speech{ext}", time.perf_counter()))[0]
+        rec = Recording(audio, f"speech{audio_ext(mime)}", time.perf_counter())
+        text, self.last_service = self.transcriber.transcribe(rec)
+        return text
 
     def parts(self, reply: str) -> list[str]:
         """The reply as the voice reads it, in sentences ("$360.00" -> "$360")."""
@@ -524,21 +530,129 @@ class BrowserChat:
     """Messages from the page go to the ChatSession one at a time, each on a worker thread, so
     the page stays live while the agents work. Typed ones come as text; spoken ones (the
     microphone button, with a `PageVoice`) as audio, transcribed first, and their reply and
-    the lines said during the search are read aloud by the page."""
+    the lines said during the search are read aloud by the page.
+
+    The page's New chat button (`new_chat()`) ends the chat: everything said and answered
+    until then belongs to it. The next chat is a new buyer (a new session, so nothing carries
+    over). With a `recorder` (--record) each chat is kept as a live-evaluation run when it
+    ends. With a `script` too (--voice-test, src/eval_spoken.py) each chat is one spoken test:
+    the page shows the next line to say, and each turn keeps how it was heard and understood
+    and the page's timings."""
 
     def __init__(self, chat: ChatSession, board: LiveBoard, voice: PageVoice | None = None,
-                 recorder: Any = None):  # fmt: skip
+                 recorder: Any = None, script: Any = None):  # fmt: skip
         self.chat, self.board, self.voice = chat, board, voice
         self.narrator = Narrator(board, chat.cfg) if voice else None
-        self.recorder = recorder  # an eval_live.LiveRecorder with --record: each search is a run
+        self.recorder = recorder  # an eval_live.LiveRecorder with --record: each chat is a run
+        self.script = script  # an eval_spoken.Script with --voice-test: each chat is a test
+        self.session = getattr(chat, "session_id", "web")
+        self.chats = 1
         self._lock = threading.Lock()
 
-    def start(self) -> None:
+    def start(self, spoken: bool = False) -> None:
+        """The greeting, read aloud when `spoken` (after New chat: the page may play sound)."""
         line = self.chat.opening()
         if line:
-            self.board.say("assistant", line)
+            say = {"say": self.voice.parts(line)} if spoken and self.voice else {}
+            self.board.say("assistant", line, **say)
             if self.recorder:
                 self.recorder.note("assistant", line)
+        self._show_script()
+
+    def _now(self) -> str:
+        from src.eval_spoken import moment
+
+        return moment(self.chat.stage, self.script.searched)
+
+    def _show_script(self) -> None:
+        if self.script is not None:
+            self.board.publish("script", **self.script.status(self._now()))
+
+    def _save(self, outcome: str = "done") -> Path | None:
+        """Keep the chat so far as a run (with --record, if anything was said)."""
+        rec, script = self.recorder, self.script
+        if rec is None or not rec.turn or (script is not None and script.test is None):
+            return None
+        if script is not None:
+            if outcome == "done" and not script.finished:
+                outcome = "ended early"
+            out = rec.save(script.request(), outcome)
+            what = f"test {script.i + 1} of {len(script.tests)} ({script.test['id']})"
+        else:
+            out = rec.save(outcome=outcome)
+            what = "chat"
+        print(f"[record] {what} saved in {out}; sheets in "
+              f"{self.chat.cfg['live_eval']['labels_dir']}/{out.name}_*.csv")  # fmt: skip
+        return out
+
+    def new_chat(self) -> tuple[bool, str]:
+        """The page's New chat button: the chat so far is saved (with --record), and a new one
+        starts with a new buyer. In the spoken tests, the next test."""
+        if not self._lock.acquire(blocking=False):
+            return False, "still working on the last message"
+        try:
+            old = self.chat
+            self._save()
+            if self.recorder is None and old.turns > 1:  # its summary, as at Ctrl+C
+                threading.Thread(target=old.save_summary, daemon=True).start()
+            self.chats += 1
+            name = f"{self.session}-{self.chats}"
+            if self.script is not None:
+                self.script.next_test()
+                name = f"voice-test-{self.script.test['id'] if self.script.test else 'done'}"
+            self.chat = ChatSession(old.app, name, old.cfg, llm=old.llm)
+            self.board.publish("reset")
+            if self.script is not None and self.script.test is None:
+                self.board.say("assistant", "That was the last test. Thank you!")
+                self._show_script()
+            else:
+                self.start(spoken=self.voice is not None)
+            return True, "ok"
+        finally:
+            self._lock.release()
+
+    def stop(self) -> None:
+        """At Ctrl+C: keep the chat so far (unless a turn is still running). For a spoken
+        test, `--from <test>` starts it again."""
+        if self._lock.acquire(timeout=5):
+            try:
+                self._save("stopped")
+            finally:
+                self._lock.release()
+
+    def timing(self, data: dict[str, Any]) -> tuple[bool, str]:
+        """The page's timings for the last spoken turn (when its reply finished playing)."""
+        if self.recorder is None:
+            return False, "not recording"
+        if not self._lock.acquire(timeout=60):
+            return False, "still working on the last message"
+        try:
+            from src.eval_spoken import page_timings
+
+            turn = self.recorder.last_spoken_turn()
+            if turn is not None:
+                self.recorder.annotate(turn, page=page_timings(data))
+            return True, "ok"
+        finally:
+            self._lock.release()
+
+    def script_action(self, action: str) -> tuple[bool, str]:
+        """The cue card's buttons: own (the next turn is in my own words), skip (this line)."""
+        if self.script is None or self.script.test is None:
+            return False, "no spoken test is running"
+        if action not in ("own", "skip"):
+            return False, f"unknown action {action!r}"
+        if not self._lock.acquire(blocking=False):
+            return False, "still working on the last message"
+        try:
+            if action == "own":
+                self.script.own_next = not self.script.own_next
+            else:
+                self.script.skip()
+            self._show_script()
+            return True, "ok"
+        finally:
+            self._lock.release()
 
     def _recorded(self, on_task: Callable) -> Callable:
         """`on_task` for the page, and for the recorder too when there is one."""
@@ -569,32 +683,49 @@ class BrowserChat:
             return False, "too short: click the microphone, talk, then click it again"
         if not self._lock.acquire(blocking=False):
             return False, "still working on the last message"
-        threading.Thread(target=self.spoken, args=(audio, mime, True), daemon=True).start()
+        threading.Thread(target=self.spoken, args=(audio, mime, True, seconds),
+                         daemon=True).start()  # fmt: skip
         return True, "ok"
 
-    def spoken(self, audio: bytes, mime: str, locked: bool = False) -> None:
+    def spoken(self, audio: bytes, mime: str, locked: bool = False,
+               seconds: float | None = None) -> None:  # fmt: skip
         """One spoken turn: transcribe, then the turn, read aloud by the page."""
         try:
             self.board.publish("status", text="Transcribing…")
+            t0 = time.perf_counter()
             try:
                 text = self.voice.transcribe(audio, mime)
             except Exception as e:  # noqa: BLE001 - any failure: say so, the page keeps going
                 self.board.error(f"Couldn't make out what you said ({e}). Try again, or type it.")
                 return
-            self.turn(text, via="voice")
+            heard = {"stt": self.voice.last_service, "speech_s": seconds,
+                     "stt_s": round(time.perf_counter() - t0, 3)}  # fmt: skip
+            self.turn(text, via="voice", heard=heard, audio=(audio, audio_ext(mime)))
         finally:
             if locked:
                 self._lock.release()
 
-    def turn(self, text: str, locked: bool = False, via: str = "typed") -> None:
+    def turn(self, text: str, locked: bool = False, via: str = "typed",
+             heard: dict | None = None, audio: tuple[bytes, str] | None = None) -> None:  # fmt: skip
         """One turn, on the calling thread (the page's turns run on a worker). A spoken one
-        (`via="voice"`) is narrated, and its reply comes with the sentences to read aloud."""
+        (`via="voice"`) is narrated, and its reply comes with the sentences to read aloud.
+        `heard`: the transcription service, its time and the speech's length."""
         spoken = via == "voice" and self.narrator is not None
-        rec = self.recorder
+        script = self.script if self.script is not None and self.script.test else None
+        rec = self.recorder if self.script is None or script is not None else None
+        line = None
         try:
+            now = self._now() if script else None
+            line = script.take(now) if script else None
             self.board.begin_turn(text, via)
             if rec:
-                rec.begin(text, via=via)
+                rec.begin(text, scripted=line is not None, via=via)
+                if script:
+                    rec.annotate(moment=now, line=line, test=script.test["id"])
+                if heard:
+                    rec.annotate(voice=heard)
+                if audio:
+                    rec.attach_audio(*audio)
             llm = getattr(self.chat, "llm", None)
             mark = llm.mark() if llm else None
             if spoken:
@@ -607,18 +738,23 @@ class BrowserChat:
                 self.board.end_turn(reply, state, answered=llm.answered_by(mark) if llm else [])
             if rec:
                 rec.end(reply, state)
-                if state.get("live_search"):  # a search happened: that's one run
-                    out = rec.save()
-                    print(f"[record] saved {out}; label sheets in "
-                          f"{self.chat.cfg['live_eval']['labels_dir']}/{out.name}_*.csv")  # fmt: skip
-        except LLMError as e:
-            self.board.error(f"LLM error: {e}")
-            if rec:
-                rec.error(e)
+            if script:
+                from src.eval_spoken import check, understood
+
+                got = understood(state, self.chat.cfg)
+                script.searched = script.searched or bool(state.get("live_search"))
+                if rec:
+                    rec.annotate(understood=got,
+                                 checks=check(line["expect"], got) if line else None)  # fmt: skip
+                self._show_script()
         except Exception as e:  # noqa: BLE001 - one failed turn must not stop the page
-            self.board.error(f"{type(e).__name__}: {e}")
+            self.board.error(f"LLM error: {e}" if isinstance(e, LLMError)
+                             else f"{type(e).__name__}: {e}")  # fmt: skip
             if rec:
                 rec.error(e)
+            if script is not None and line is not None:  # the line wasn't answered: say it again
+                script.j -= 1
+                self._show_script()
         finally:
             if locked:
                 self._lock.release()
@@ -671,7 +807,7 @@ def make_handler(board: LiveBoard, chat: BrowserChat | None):
 
         def do_POST(self):
             path = urlsplit(self.path).path
-            if path not in ("/api/send", "/api/voice"):
+            if path not in ("/api/send", "/api/voice", "/api/timing", "/api/script", "/api/new"):
                 return self._json(404, {"error": "not found"})
             if chat is None:
                 return self._json(409, {"error": "voice mode: talk in the terminal"})
@@ -685,9 +821,19 @@ def make_handler(board: LiveBoard, chat: BrowserChat | None):
                                             float(seconds) if seconds else None)  # fmt: skip
                 return self._json(202 if ok else 409, {"ok": ok, "detail": why})
             try:
-                text = json.loads(body or b"{}").get("text", "")
+                sent = json.loads(body or b"{}")
             except ValueError:
                 return self._json(400, {"error": 'send JSON like {"text": "..."}'})
+            if path == "/api/timing":
+                ok, why = chat.timing(sent if isinstance(sent, dict) else {})
+                return self._json(200 if ok else 409, {"ok": ok, "detail": why})
+            if path == "/api/new":
+                ok, why = chat.new_chat()
+                return self._json(200 if ok else 409, {"ok": ok, "detail": why})
+            if path == "/api/script":
+                ok, why = chat.script_action(str(sent.get("action", "")))
+                return self._json(200 if ok else 409, {"ok": ok, "detail": why})
+            text = sent.get("text", "") if isinstance(sent, dict) else ""
             ok, why = chat.submit(str(text))
             return self._json(202 if ok else 409, {"ok": ok, "detail": why})
 
@@ -802,14 +948,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--session", default="web", help="buyer-memory session id")
     ap.add_argument("--db", help="buyer-memory SQLite file (default data/buyer_memory.sqlite)")
     ap.add_argument("--record", action="store_true",
-                    help="with --live or --replay: keep each search as a live-evaluation run "
-                         "(eval/results/live, label sheets in data/raw/labels)")  # fmt: skip
+                    help="with --live or --replay: keep each chat (until New chat) as a "
+                         "live-evaluation run (eval/results/live, label sheets in "
+                         "data/raw/labels)")  # fmt: skip
+    ap.add_argument("--voice-test", action="store_true",
+                    help="with --record: the spoken tests (eval/voice_tests.json), one run each; "
+                         "the page shows the next line to say")  # fmt: skip
+    ap.add_argument(
+        "--from",
+        dest="start",
+        metavar="TEST",
+        help="with --voice-test: start at this test (to carry on after a stop)",
+    )
     add_live_options(ap)
     args = ap.parse_args(argv)
 
     cfg = load_config()
     if args.record and not (args.live or args.replay):
         ap.error("--record needs --live (or --replay FILE)")
+    if args.voice_test and (not args.record or args.no_mic):
+        ap.error("--voice-test needs --record, and the microphone (no --no-mic)")
     if args.record:  # the live evaluation's settings (src/eval_live.py)
         from src.eval_live import eval_config
 
@@ -834,19 +992,32 @@ def main(argv: list[str] | None = None) -> int:
         voice = PageVoice(cfg, names=sorted(names))
         voice.warm_up()
     info = run_info(cfg, data, llm, "typed", mic=voice is not None)
+    info.update(record=bool(args.record), script=bool(args.voice_test))
     board = LiveBoard(cfg, data, CardDetails(cfg, offline=args.offline), info=info)
     recorder = None
     if args.record:
         from src.eval_live import LiveRecorder
 
         recorder = LiveRecorder(cfg, llm, data, via="web page", replay=args.replay)
-    chat = BrowserChat(ChatSession(app, args.session, cfg, llm=llm), board, voice, recorder)
+    script, session = None, args.session
+    if args.voice_test:
+        from src.eval_live import load_requests
+        from src.eval_spoken import Script, load_tests
+
+        script = Script(load_tests(cfg, args.start), load_requests(cfg))
+        session = f"voice-test-{script.test['id']}"
+    chat = BrowserChat(ChatSession(app, session, cfg, llm=llm), board, voice, recorder, script)
     page = open_page(cfg, data, llm, "typed", chat, args.port,
                      False if args.no_browser else None, board)  # fmt: skip
     print(f"model: {llm.label} | listings: {info['listings']}")
-    if recorder:
-        print(f"Recording: each search is a run in {cfg['live_eval']['results_dir']} "
-              f"({cfg['merchant']['live_limit']} listings per search)")  # fmt: skip
+    if script:
+        print(f"Spoken tests: {len(script.tests)}, from {script.test['id']}; each test is a run "
+              f"in {cfg['live_eval']['results_dir']} ({cfg['merchant']['live_limit']} listings "
+              "per search). Follow the lines on the page; New chat saves a test and starts "
+              "the next.")  # fmt: skip
+    elif recorder:
+        print(f"Recording: each chat is a run in {cfg['live_eval']['results_dir']}, saved when "
+              f"you press New chat ({cfg['merchant']['live_limit']} listings per search)")  # fmt: skip
     print(f"Open {page.url} (Ctrl+C here to stop)")
     chat.start()
     try:
@@ -855,6 +1026,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        chat.stop()  # with --record: keep the chat so far
         page.close()
         saved = chat.chat.save_summary()
         if saved:

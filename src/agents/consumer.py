@@ -94,6 +94,27 @@ def tidy_intent(intent, request: str):
     return intent.model_copy(update=update) if update else intent
 
 
+def says_something(intent: IntentExtraction | ParsedQuery) -> bool:
+    """Whether a message states anything a search uses: "thanks!" doesn't, "under $70" does."""
+    return bool(intent.set_code or intent.budget or intent.min_condition or intent.variant
+                or intent.excluded_variants or intent.any_printing or intent.is_consultative
+                or (intent.persona if isinstance(intent, IntentExtraction) else False))  # fmt: skip
+
+
+def follow_on(intent: IntentExtraction | ParsedQuery, previous: ParsedQuery) -> IntentExtraction:
+    """A message after a search that names no card changes that search: what it says replaces
+    the same thing in the last search, and the rest stays. "What about under $70?" after Base
+    Set Mewtwo under $60 is Base Set Mewtwo under $70. A price check is the new message's own."""
+    stated = intent.model_dump(exclude_unset=isinstance(intent, ParsedQuery))
+    data = previous.model_dump(exclude={"filled_from_memory"})
+    for k, v in stated.items():
+        said = k in data and v not in (None, [], False) and not (k == "budget" and not v)
+        if said or k in ("is_consultative", "asked_price"):
+            data[k] = v
+    return IntentExtraction(**{k: data.get(k) for k in IntentExtraction.model_fields
+                               if data.get(k) is not None})  # fmt: skip
+
+
 def parse_intent(llm: LLM, text: str) -> IntentExtraction:
     prompt = f"Buyer request:\n<request>\n{text}\n</request>"
     return llm.json(tag="intent", system=INTENT_SYSTEM, prompt=prompt, schema=IntentExtraction)
@@ -128,7 +149,8 @@ def make_intent_node(
     """Build the INTENT node (Consumer Agent, LLM + Memory).
 
     The saved profile is not shown to the LLM: it reads only this message, and code fills
-    the gaps from memory afterwards. `llm_parser(text, saved_profile)` replaces the LLM call.
+    the gaps from memory afterwards. A message after a search that names no card changes that
+    search (`follow_on`). `llm_parser(text, saved_profile)` replaces the LLM call.
     """
     cfg = config or load_config()
     mem = memory or BuyerMemory()
@@ -150,7 +172,11 @@ def make_intent_node(
             intent = llm_parser(combined_input, saved_profile)
         else:
             intent = parse_intent(model, combined_input)
-        parsed = apply_memory(tidy_intent(intent, user_input), saved_profile)
+        intent = tidy_intent(intent, user_input)
+        previous = state.get("previous_query")
+        if previous is not None and not intent.card_name and says_something(intent):
+            intent = follow_on(intent, previous)  # "what about under $70?"
+        parsed = apply_memory(intent, saved_profile)
 
         timings = dict(state.get("stage_timings", {}))
         timings["INTENT"] = round(time.perf_counter() - t0, 4)

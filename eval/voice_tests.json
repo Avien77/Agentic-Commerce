@@ -1,0 +1,151 @@
+{
+  "about": "The spoken live tests (docs/labeling.md, eval/PREREG.md amendment 2). Ten short conversations, spoken into the web page's microphone in this order: `python -m src --ui --live --record --voice-test`. Each test ends on the search of one request in eval/live_requests.json (`request`), which the label sheets are about. A line is said at a moment of the conversation (`when`): start (before any search), question (it asked a question), read-back (it read the request back) or results (after the results). `expect` is what the system should have understood once it has answered the line; `change` names what the line changes. A follow-up meant to reuse a search names a card searched in an earlier test, so it costs no Apify credit: Blastoise in test 3 (test 2's search) and Rayquaza in test 10 (test 9's).",
+  "tests": [
+    {
+      "id": "charizard_base",
+      "request": "charizard_base",
+      "tests": "small talk first; condition and a big budget in one sentence; a lower budget after the results",
+      "lines": [
+        {"when": "start", "say": "I'm good, thanks! How are you?",
+         "expect": {"state": "SMALLTALK"}},
+        {"when": "start", "say": "I'm looking for a Base Set Charizard, lightly played or better, for under nine hundred dollars.",
+         "expect": {"state": "CONFIRM", "card": "Charizard", "set": "Base Set", "budget": 900, "condition": "LP"}},
+        {"when": "read-back", "say": "Yes, that's right.",
+         "expect": {"state": "DONE", "search": "new", "card": "Charizard", "budget": 900}},
+        {"when": "results", "say": "Okay. What if I only want to spend up to seven hundred?", "change": "budget after the results",
+         "expect": {"state": "CONFIRM", "card": "Charizard", "set": "Base Set", "budget": 700, "condition": "LP"}},
+        {"when": "read-back", "say": "Yes, go ahead.",
+         "expect": {"state": "DONE", "search": "reused", "card": "Charizard", "budget": 700}}
+      ]
+    },
+    {
+      "id": "blastoise_base",
+      "request": "blastoise_base",
+      "tests": "a different card at the read-back",
+      "lines": [
+        {"when": "start", "say": "Can you find me a Base Set Venusaur under two hundred and fifty dollars?",
+         "expect": {"state": "CONFIRM", "card": "Venusaur", "set": "Base Set", "budget": 250}},
+        {"when": "read-back", "say": "Oh, sorry, I meant Blastoise, not Venusaur.", "change": "card at the read-back",
+         "expect": {"state": "CONFIRM", "card": "Blastoise", "set": "Base Set", "budget": 250}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "new", "card": "Blastoise", "budget": 250}}
+      ]
+    },
+    {
+      "id": "mewtwo_base",
+      "request": "mewtwo_base",
+      "tests": "a budget change at the read-back; a different card after the results",
+      "lines": [
+        {"when": "start", "say": "I want a Base Set Mewtwo. My budget is about forty-five bucks.",
+         "expect": {"state": "CONFIRM", "card": "Mewtwo", "set": "Base Set", "budget": 45}},
+        {"when": "read-back", "say": "Actually, let's make it sixty.", "change": "budget at the read-back",
+         "expect": {"state": "CONFIRM", "card": "Mewtwo", "set": "Base Set", "budget": 60}},
+        {"when": "read-back", "say": "Yep.",
+         "expect": {"state": "DONE", "search": "new", "card": "Mewtwo", "budget": 60}},
+        {"when": "results", "say": "How about a Base Set Blastoise instead?", "change": "card after the results",
+         "expect": {"state": "CONFIRM", "card": "Blastoise", "set": "Base Set"}},
+        {"when": "read-back", "say": "Yes, please.",
+         "expect": {"state": "DONE", "search": "reused", "card": "Blastoise"}}
+      ]
+    },
+    {
+      "id": "pikachu_base",
+      "request": "pikachu_base",
+      "tests": "a vague request that needs a question",
+      "lines": [
+        {"when": "start", "say": "Hey, do you have any Pikachu cards?",
+         "expect": {"state": "CLARIFY", "card": "Pikachu"}},
+        {"when": "question", "say": "The original one from Base Set, under ten dollars.", "change": "the answer to its question",
+         "expect": {"state": "CONFIRM", "card": "Pikachu", "set": "Base Set", "budget": 10}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "new", "card": "Pikachu", "budget": 10}}
+      ]
+    },
+    {
+      "id": "gengar_fossil",
+      "request": "gengar_fossil",
+      "tests": "holo and the set in casual words; only near mint after the results",
+      "lines": [
+        {"when": "start", "say": "I'm after a holo Gengar from the Fossil set. I can spend two hundred and fifty.",
+         "expect": {"state": "CONFIRM", "card": "Gengar", "set": "Fossil", "budget": 250, "variant": "holo"}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "new", "card": "Gengar", "budget": 250}},
+        {"when": "results", "say": "Can you show me just the near mint ones?", "change": "condition after the results",
+         "expect": {"state": "CONFIRM", "card": "Gengar", "set": "Fossil", "budget": 250, "condition": "NM"}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "reused", "card": "Gengar", "condition": "NM"}}
+      ]
+    },
+    {
+      "id": "charizard_ex_151",
+      "request": "charizard_ex_151",
+      "tests": "the set said as a number; a price question about the same card after the results",
+      "lines": [
+        {"when": "start", "say": "I'm looking for a Charizard ex from the one fifty-one set, under forty dollars.",
+         "expect": {"state": "CONFIRM", "card": "Charizard ex", "set": "151", "budget": 40}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "new", "card": "Charizard ex", "budget": 40}},
+        {"when": "results", "say": "Is thirty-five dollars a fair price for that card?", "change": "a price question after the results",
+         "expect": {"state": "DONE", "card": "Charizard ex", "price_check": true}}
+      ]
+    },
+    {
+      "id": "pikachu_vmax",
+      "request": "pikachu_vmax",
+      "tests": "filler words; a budget change said as \"no wait\"",
+      "lines": [
+        {"when": "start", "say": "Um, I'd like a Pikachu VMAX from Vivid Voltage, for like fifteen dollars.",
+         "expect": {"state": "CONFIRM", "card": "Pikachu VMAX", "set": "Vivid Voltage", "budget": 15}},
+        {"when": "read-back", "say": "No wait, make it twenty.", "change": "budget at the read-back",
+         "expect": {"state": "CONFIRM", "card": "Pikachu VMAX", "set": "Vivid Voltage", "budget": 20}},
+        {"when": "read-back", "say": "Yes, that's it.",
+         "expect": {"state": "DONE", "search": "new", "card": "Pikachu VMAX", "budget": 20}}
+      ]
+    },
+    {
+      "id": "lugia_alt",
+      "request": "lugia_alt",
+      "tests": "alternate art said out loud; a higher budget after the results",
+      "lines": [
+        {"when": "start", "say": "Can you look for the Lugia V alternate art from Silver Tempest? I'll pay up to four fifty.",
+         "expect": {"state": "CONFIRM", "card": "Lugia V", "set": "Silver Tempest", "budget": 450}},
+        {"when": "read-back", "say": "Correct.",
+         "expect": {"state": "DONE", "search": "new", "card": "Lugia V", "budget": 450}},
+        {"when": "results", "say": "What if I go up to five hundred?", "change": "budget after the results",
+         "expect": {"state": "CONFIRM", "card": "Lugia V", "set": "Silver Tempest", "budget": 500}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "reused", "card": "Lugia V", "budget": 500}}
+      ]
+    },
+    {
+      "id": "rayquaza_alt",
+      "request": "rayquaza_alt",
+      "tests": "a spoken four-digit budget; a different kind of buyer after the results",
+      "lines": [
+        {"when": "start", "say": "I'm hunting for the Rayquaza VMAX alt art from Evolving Skies. Budget is twelve hundred dollars.",
+         "expect": {"state": "CONFIRM", "card": "Rayquaza VMAX", "set": "Evolving Skies", "budget": 1200}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "new", "card": "Rayquaza VMAX", "budget": 1200}},
+        {"when": "results", "say": "It's a gift for my son, so the cheapest safe one is best.", "change": "the kind of buyer after the results",
+         "expect": {"state": "CONFIRM", "card": "Rayquaza VMAX", "set": "Evolving Skies", "budget": 1200, "persona": "budget_parent"}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "reused", "card": "Rayquaza VMAX", "persona": "budget_parent"}}
+      ]
+    },
+    {
+      "id": "umbreon_alt",
+      "request": "umbreon_alt",
+      "tests": "the biggest budget; a different card and budget after the results",
+      "lines": [
+        {"when": "start", "say": "Last one. I want the Umbreon VMAX alternate art from Evolving Skies, under twenty-two hundred dollars.",
+         "expect": {"state": "CONFIRM", "card": "Umbreon VMAX", "set": "Evolving Skies", "budget": 2200}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "new", "card": "Umbreon VMAX", "budget": 2200}},
+        {"when": "results", "say": "Actually, show me the Rayquaza VMAX alt art from Evolving Skies instead, under twelve hundred.", "change": "card and budget after the results",
+         "expect": {"state": "CONFIRM", "card": "Rayquaza VMAX", "set": "Evolving Skies", "budget": 1200}},
+        {"when": "read-back", "say": "Yes.",
+         "expect": {"state": "DONE", "search": "reused", "card": "Rayquaza VMAX", "budget": 1200}}
+      ]
+    }
+  ]
+}

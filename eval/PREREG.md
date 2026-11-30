@@ -162,3 +162,47 @@ has a line in `docs/decisions.md`.
    - **Coverage:** within an hour of each run, one of us searches Marketplace by hand with
      the same search text and records the first 20 results. Coverage is the share of the
      right-card listings found by hand that the scrape also has.
+
+## Amendment 2, 2026-11-30 (before any live run)
+
+Committed before the first live evaluation run; each change also has a line in
+`docs/decisions.md`.
+
+1. **The live evaluation is spoken.** The project is a voice assistant, so the 10 live runs are
+   10 spoken tests on the web page (`python -m src --ui --live --record --voice-test`), not
+   typed requests. Each test, in `eval/voice_tests.json` at this commit, is a short script that
+   ends on the search of one request in `eval/live_requests.json`, and plans one or more changes:
+   - at the read-back: a different budget (2 tests) or a different card (1)
+   - before any read-back: an answer to a clarifying question (1)
+   - after the results: a lower or higher budget (2), near mint only (1), a price question
+     about the same card (1), a different kind of buyer (1), or a different card (2)
+
+   A person reads each line aloud when the page says to. A turn the script doesn't cover (the
+   system asked something unexpected, or misunderstood) is answered in their own words and
+   counted as such. A test ends when the person presses New chat; everything said until then
+   belongs to it. The
+   listings of each test's first search are labelled as in amendment 1. Searches after it
+   reuse a scrape (the same card again, or a card an earlier test searched) and are checked
+   automatically, not labelled.
+2. **Listings per search: 65** (`live_eval.listings_per_search`), $0.81 of Apify credit, so
+   each $5 account pays for 6 searches: the 10 tests' searches, plus 2 spare for a search
+   nobody planned.
+3. **A message after the results that names no card changes the last search** ("what about
+   under $70?" keeps the card, set and condition and changes the budget). Before this, such a
+   message was a new request without a card and got "which card?". It is read back like any
+   request. This is the only change to the system; it was made before any live data was seen.
+4. **Voice metrics, per test and over the 10 tests (descriptive):**
+   - **Hearing:** word error rate of each spoken line against the line, counting spoken
+     numbers as the digits Whisper writes ("four fifty" = "450"). The person who spoke checks
+     each turn in `<run>_turns.csv` and fixes what they really said where they strayed from
+     the line; the error rate uses their version.
+   - **Understanding:** for each line, whether what the system understood (state, card, set,
+     budget, condition, variant, kind of buyer, price question) matches what the line expects.
+   - **Changes handled:** the change was understood at its turn, and the search after it used
+     it.
+   - **Waiting:** from the end of speech (the page's clock): the transcript on screen, the
+     first sound, the reply's first spoken word and its end, separately for turns with a new
+     search and turns without. Also the transcription time and service (Groq Whisper, or
+     Gemini when Groq fails).
+   - **Replies right:** the person who spoke marks each reply right or wrong for what they
+     said.

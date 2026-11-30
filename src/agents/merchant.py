@@ -416,7 +416,9 @@ def make_searching_node(
                 book = pricebook or PriceBook(cfg, real)
                 fresh_by_term[term] = live_refresh(pool, q, cfg, model, scraper_for_live(), book)
             listings, summary = fresh_by_term[term]
-            update["live_search"] = {**summary, "reused": True} if reused else summary
+            earlier = state.get("live_search") or {}
+            if not (retries and earlier.get("term") == term):  # a retry keeps its search's summary
+                update["live_search"] = {**summary, "reused": True} if reused else summary
 
         candidates = find(listings, q, cfg, relaxed=relaxed)
         timings = dict(state.get("stage_timings", {}))

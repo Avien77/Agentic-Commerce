@@ -28,6 +28,7 @@ class AgentState(TypedDict, total=False):
 
     # Consumer Agent (INTENT)
     parsed_query: ParsedQuery | None
+    previous_query: ParsedQuery | None  # set by ChatSession: the last search in this chat
 
     # Platform Agent (CLARIFY)
     clarify_count: int

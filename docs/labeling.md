@@ -1,6 +1,6 @@
 # Labeling guide: the hand checks
 
-There are three jobs for people:
+There are four jobs for people:
 
 1. **The hand check of the first snapshot.** You do this once. It measures the scraping
    pipeline: did it keep the right listings, and did it read each card right?
@@ -8,6 +8,8 @@ There are three jobs for people:
    listings it recommended good buys, and did it avoid the scams?
 3. **A manual Marketplace search for each live run.** This measures how much of what a
    person finds, the scraper finds too.
+4. **The turn check of each spoken test.** The person who spoke checks what they really said
+   and whether each reply was right (section 4).
 
 You don't search the internet to make the labels. The scraper has already collected the
 listings, and each sheet lists them with their link. You open each listing, look at it, and
@@ -83,13 +85,12 @@ pipeline section.
 
 ## 2. Labels for a live run
 
-A live run is one search. It happens one of two ways:
+The live evaluation is the 10 spoken tests: `uv run python -m src --ui --live --record
+--voice-test` (section 4). Each test is one run, and its first search is the one you label. The
+same requests can also run typed, from the scripted runner (`uv run python -m src.eval_live run
+--yes`), or from the page without `--voice-test`, where each search is a run.
 
-- **From the web page:** `uv run python -m src --ui --live --record`. Type each request from
-  `eval/live_requests.json` exactly as written, and answer the read-back with "yes".
-- **From the scripted runner:** `uv run python -m src.eval_live run --yes`.
-
-Either way, each search writes these files in `data/raw/labels/`:
+Each labelled search writes these files in `data/raw/labels/`:
 
 - `<run>_gaurav.csv` and `<run>_pablo.csv`: one sheet each, with the same rows.
 - `<run>_coverage.csv`: for the manual search (job 3).
@@ -126,7 +127,47 @@ Marketplace changes:
 `score` matches your links against the scraped listings. Coverage is the share of the
 right-card listings you found that the scrape found too.
 
-## 4. Scoring
+## 4. The spoken tests
+
+**Start:** `uv run python -m src --ui --live --record --voice-test`. Use Chrome or Safari, allow
+the microphone, and use headphones so the page doesn't hear its own voice.
+
+**Each test:** the card above the microphone shows the test, the next line to say, and when to
+say it ("When it reads your request back, say:"). Click the microphone, read the line, click
+it again. Wait for the reply to finish before the next line. When the system asks something
+the script doesn't cover, the card says so: answer in your own words. If a read-back is wrong
+(it heard "four fifty" as $4.50, say), don't read the next line: click **Next one in my own
+words** and correct it. Buttons on the card:
+
+- **Next one in my own words:** the next turn isn't the line (to correct a misunderstanding
+  the line doesn't fix).
+- **Skip this line:** when the conversation has moved past it.
+
+**New chat** (top of the conversation) ends the test: everything said and answered until then
+belongs to it. Press it after the last line's reply has been read out, or earlier to end a test
+early. The test is saved, the terminal prints where, the page starts over, and the next test
+starts with a new buyer (no memory of the last test). You can keep talking after the last line
+before you press it.
+
+Without `--voice-test`, New chat works the same way: each chat is one run, saved when you press
+it (or at Ctrl+C).
+
+**The turn sheet:** `data/raw/labels/<run>_turns.csv`, one row per spoken turn, filled by
+the person who spoke, the same day:
+
+| Column | What to put |
+|---|---|
+| `what_i_said` | starts as the line. Change it to what you really said if you strayed from it; write it for turns in your own words. The word error rate uses it |
+| `reply_ok` | `yes` if the reply was right for what you said: it understood you, and what it said was true and made sense. `no` if not |
+| `note` | anything worth saying: it misheard a word, the reply was too long, it paused too long |
+
+The audio of each turn is in `data/raw/voice/<run>/` if you need to listen again.
+
+**If something breaks:** Ctrl+C keeps what was said in the current test (its outcome is
+"stopped"). Start again from that test with `--from <test id>`. That test then runs again from
+its first line, and its search scrapes again.
+
+## 5. Scoring
 
 ```bash
 uv run python -m src.eval_live score eval/results/live/<run folder>
@@ -137,6 +178,7 @@ uv run python -m src.eval_live score eval/results/live/*/      # every run, plus
 
 - `labels_<person>.csv` and `coverage.csv`: your answers, without the links, so they can be
   committed.
+- `turns_checked.csv` for a spoken test: each turn with your turn check.
 - `score.json` and `score.md`.
 
 **The score includes:**
@@ -155,5 +197,14 @@ uv run python -m src.eval_live score eval/results/live/*/      # every run, plus
 - **Card reading:** the card it read against your labels.
 - **Wrong drops:** listings of the right card that it dropped.
 - **Coverage.**
+- **By voice,** for a spoken test:
+  - the word error rate
+  - the lines it understood (state, card, set, budget, condition and so on, against what each
+    line expects)
+  - the changes it handled: understood, then used in the search after
+  - whether every search kept to the budget
+  - the waits from the end of speech: the transcript, the first sound, and the reply's first
+    spoken word, with and without a new search
+  - the replies you marked right
 
 Where you two disagree, that listing counts as undecided, not as yes or no.

@@ -165,7 +165,8 @@ class ChatSession:
     the buyer's reply with one line of small talk and asks what they are looking for; if that
     reply already asks for a card, it goes straight to the request. A request can get one
     clarifying question; with `dialogue.confirm` it is then read back ("Okay, so just to
-    confirm...") and searched only after a yes. A correction is read back once more.
+    confirm...") and searched only after a yes. A correction is read back once more. After a
+    search, a message that names no card changes that search ("what about under $70?").
 
         chat = ChatSession(build_graph())
         print(chat.opening())                     # Hi! I'm your AI card-shopping assistant...
@@ -194,6 +195,7 @@ class ChatSession:
         self.request: str | None = None  # the request being worked on
         self.answers: list[str] = []  # its clarify answer and corrections, in order
         self.query = None  # the parsed request waiting for a yes
+        self.last_query = None  # the last search: a message naming no card changes it
         self.question = ""  # the last read-back
         self.confirm_count = 0
         self.sample_note_said = False  # the "these are sample listings" note, said once
@@ -268,6 +270,7 @@ class ChatSession:
             "humanizer_retry_count": 0,
             "confirm_first": self.confirm,
             "sample_note_said": self.sample_note_said,
+            "previous_query": self.last_query,
         }
         if self.stage == "smalltalk":
             self.stage = "request"
@@ -310,6 +313,7 @@ class ChatSession:
         else:
             self.stage = "request"
             self.request, self.answers, self.query = None, [], None
+            self.last_query = result.get("parsed_query") or self.last_query
             self.sample_note_said = True
             reply = result["final_response"]
         return self._say(reply), result
