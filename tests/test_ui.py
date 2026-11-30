@@ -89,6 +89,7 @@ def test_a_search_shows_each_listing_with_its_market_value_and_seller(ui_cfg, ll
     assert res["funnel"]["steps"][0]["label"] == "All sample listings"
     end = last(board, "turn")
     assert end["phase"] == "end" and end["state"] == "DONE" and not board.busy
+    assert end["answered"] == ["rules (offline)"]  # who answered this turn's LLM calls
 
 
 def test_a_live_search_links_each_listing_and_shows_the_funnel(ui_cfg, llm, data, memory, tmp_path):

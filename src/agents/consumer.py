@@ -38,9 +38,11 @@ class IntentExtraction(BaseModel):
 
 INTENT_SYSTEM = """Parse the buyer's Pokemon TCG request into structured JSON fields.
 Rules:
-- card_name: the card with its suffix ("Charizard", "Charizard ex", "Pikachu VMAX").
-- set_code: the TCGdex set id if you are sure (e.g. "base1"), otherwise the set name as said
-  ("Base Set", "151"). Null if no set is mentioned.
+- card_name: the card with its suffix ("Charizard", "Charizard ex", "Pikachu VMAX"), without
+  art or rarity words ("Lugia V alt art" -> "Lugia V").
+- set_code: the TCGdex set id if you are sure (e.g. "base1"), otherwise the set name exactly as
+  said ("Base Set", "151", "Silver Tempest"); never shorten or invent a code. Null if no set
+  is mentioned.
 - budget: the most the buyer will spend, in USD. Null if not stated.
 - min_condition: NM, LP, MP, HP or DMG only if the buyer sets a minimum ("at least LP").
 - variant: normal, holo, reverse or 1st edition if the buyer asks for one;
@@ -51,9 +53,45 @@ Rules:
   this message points to one. Do not guess.
 - is_consultative: true when the buyer asks for advice or a price check instead of asking
   to buy, e.g. "is $40 fair for a Base Set Charizard?"; asked_price is the price they ask
-  about.
+  about. A clarification answer only fills in what was asked: "About $100" after a budget
+  question is the budget, not a price check.
 Use only what this message says. If clarification answers or corrections follow the request,
 they change it, and the latest one wins (e.g. "under $400" then "make it $300" -> 300)."""
+
+
+ART_WORDS = re.compile(
+    r"\b(alt(?:ernate)?\.?\s*art|full\s*art|special\s+illustration(?:\s+rare)?|"
+    r"illustration\s+rare|sir|secret\s+rare|hyper\s+rare|rainbow\s+rare|gold\s+rare|"
+    r"reverse\s+holo|holo(?:foil)?)\b",
+    re.IGNORECASE,
+)
+PRICE_QUESTION = re.compile(
+    r"\b(fair|worth|good\s+(?:price|deal)|over\s?priced|under\s?priced|reasonable|rip\s?-?off|"
+    r"too\s+(?:cheap|expensive|much|high|low)|price\s+check|going\s+(?:rate|for)|value|"
+    r"how\s+much\s+(?:is|are|does|do|should|would))\b",
+    re.IGNORECASE,
+)
+
+
+def card_name_only(name: str) -> str:
+    """The card's name without art or rarity words: "Lugia V alt art" -> "Lugia V". Listings
+    name the card, so "alt art" in the name would match nothing."""
+    cleaned = " ".join(ART_WORDS.sub(" ", name).split()).strip(" -,")
+    return cleaned or name
+
+
+def tidy_intent(intent, request: str):
+    """Code guards on the parsed request, for models that skip a rule: art words out of the
+    card name, and no price check unless the buyer's own request asks one ("fair", "worth",
+    ...). A clarify answer like "About $100" stays a budget."""
+    update: dict[str, Any] = {}
+    if intent.card_name:
+        name = card_name_only(intent.card_name)
+        if name != intent.card_name:
+            update["card_name"] = name
+    if intent.is_consultative and not PRICE_QUESTION.search(request):
+        update.update(is_consultative=False, asked_price=None)
+    return intent.model_copy(update=update) if update else intent
 
 
 def parse_intent(llm: LLM, text: str) -> IntentExtraction:
@@ -112,7 +150,7 @@ def make_intent_node(
             intent = llm_parser(combined_input, saved_profile)
         else:
             intent = parse_intent(model, combined_input)
-        parsed = apply_memory(intent, saved_profile)
+        parsed = apply_memory(tidy_intent(intent, user_input), saved_profile)
 
         timings = dict(state.get("stage_timings", {}))
         timings["INTENT"] = round(time.perf_counter() - t0, 4)

@@ -14,7 +14,9 @@ Bounded loops:
 
 import argparse
 import json
+import re
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -36,12 +38,29 @@ from src.agents.platform import (
     smalltalk_reply,
 )
 from src.config import load_config, repo_path
-from src.llm import LLM, LLMError, make_llm
+from src.llm import LLM, LLMError, make_llm, offline_handler
 from src.memory import BuyerMemory
 from src.pipeline import MarketData, load_data
 from src.state import AgentState
 
 Node = Callable[[AgentState], dict[str, Any]]
+
+CHAT_SUMMARY_SYSTEM = """You write a short note about a finished chat between a Pokémon card buyer
+and a shopping assistant, for the buyer to read later.
+In 2 to 4 plain sentences: what the buyer wanted (card, budget, condition or other wishes),
+what the assistant recommended (card and total, with amounts exactly as written in the chat) or
+why nothing fit, and anything left open. Use only what the chat says. No lists or markdown."""
+
+
+@offline_handler("chat_summary")
+def offline_chat_summary(_system: str, prompt: str) -> str:
+    """Rule-based stand-in for the summary call: the buyer's requests and the last answer."""
+    asked = re.findall(r"^Buyer: (.+)$", prompt, flags=re.MULTILINE)
+    said = re.findall(r"^Assistant: (.+)$", prompt, flags=re.MULTILINE)
+    parts = [f"The buyer said: {'; '.join(asked)}." if asked else ""]
+    if said:
+        parts.append(f"The last answer was: {said[-1]}")
+    return " ".join(p for p in parts if p)
 
 
 def build_graph(
@@ -179,6 +198,8 @@ class ChatSession:
         self.confirm_count = 0
         self.sample_note_said = False  # the "these are sample listings" note, said once
         self.turns = 0
+        self.log: list[tuple[str, str]] = []  # ("Buyer" | "Assistant", text), for the summary
+        self.started = time.localtime()
 
     def opening(self) -> str | None:
         """The first line, before the buyer says anything; None without a greeting."""
@@ -186,9 +207,53 @@ class ChatSession:
             return None
         self.stage = "smalltalk"
         self.turns += 1
+        self.log.append(("Assistant", self.cfg["dialogue"]["greeting"]))
         return self.cfg["dialogue"]["greeting"]
 
     def send(
+        self, text: str, on_task: Callable[[str, str], None] | None = None
+    ) -> tuple[str, AgentState]:
+        """The reply and the final state; both sides go into the chat log for `summary()`.
+        See `_send()`."""
+        reply, state = self._send(text, on_task)
+        self.log += [("Buyer", text), ("Assistant", reply)]
+        return reply, state
+
+    def summary(self) -> str | None:
+        """A short note on the chat (what was asked, what was recommended, what is open), or
+        None if the buyer never said anything. If the LLM fails, a plain rule-based note."""
+        if not any(who == "Buyer" for who, _ in self.log):
+            return None
+        chat = "\n".join(f"{who}: {' '.join(text.split())}" for who, text in self.log)
+        prompt = f"The chat:\n<chat>\n{chat}\n</chat>"
+        try:
+            return self.llm.text(tag="chat_summary", system=CHAT_SUMMARY_SYSTEM, prompt=prompt)
+        except LLMError:
+            return offline_chat_summary("", prompt)
+
+    def save_summary(self, folder: str | Path | None = None) -> Path | None:
+        """Write the summary and the whole chat to `dialogue.summary_dir` (gitignored: it holds
+        the buyer's own requests). None when there is nothing to save or saving is off."""
+        d = self.cfg["dialogue"]
+        if not d.get("save_summary", True):
+            return None
+        note = self.summary()
+        if note is None:
+            return None
+        out = Path(folder) if folder else repo_path(d.get("summary_dir", "chats"))
+        out.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S", self.started)
+        name = re.sub(r"[^A-Za-z0-9_-]+", "-", self.session_id)[:40] or "chat"
+        path = out / f"{stamp}_{name}.md"
+        lines = [f"# Chat on {time.strftime('%Y-%m-%d %H:%M', self.started)}", "", note, "",
+                 "## The conversation", ""]  # fmt: skip
+        lines += [
+            f"**{'You' if who == 'Buyer' else 'Assistant'}:** {text}  " for who, text in self.log
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def _send(
         self, text: str, on_task: Callable[[str, str], None] | None = None
     ) -> tuple[str, AgentState]:
         """The reply and the final state. `on_task(name, phase, info)` is called as each node
@@ -364,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
         memory = BuyerMemory(args.db) if args.db else BuyerMemory()
     app = build_graph(cfg, memory=memory, llm=llm, data=data)
     where = "live" if cfg["merchant"]["live"] else f"{len(data.listings)} ({data.source})"
-    print(f"model: {llm.model} | listings: {where}\n")
+    print(f"model: {llm.label} | listings: {where}\n")
 
     if args.demo:
         ok = run_sample_queries(app, cfg)
@@ -390,4 +455,7 @@ def main(argv: list[str] | None = None) -> int:
         except LLMError as e:
             reply = f"(LLM error: {e})"
         print(f"assistant: {reply}")
+    saved = chat.save_summary()
+    if saved:
+        print(f"Chat summary saved to {saved}")
     return 0

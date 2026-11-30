@@ -119,7 +119,7 @@ def listing_row(
     entry = data.prices.get(x.card_key or "") or {}
     variants = entry.get("variants") or {}
     market = item.market_price
-    for_cond = condition_adjusted(market, x.condition, config) if market else None
+    for_cond = condition_adjusted(market, x.condition, config, x.set_code) if market else None
     lc = item.landed_cost
     total = lc.total if lc else x.price
     product = details.get("tcgplayer_product")
@@ -328,10 +328,16 @@ class LiveBoard:
             self.publish("task", step=name, phase=phase)
 
     def end_turn(
-        self, reply: str, state: AgentState, via: str = "typed", say: list[str] | None = None
+        self,
+        reply: str,
+        state: AgentState,
+        via: str = "typed",
+        say: list[str] | None = None,
+        answered: list[str] | None = None,
     ) -> None:
         """The reply, the results and the end of the turn. `say`: the reply in sentences, for
-        the page to read aloud (a turn spoken into the page's microphone)."""
+        the page to read aloud (a turn spoken into the page's microphone). `answered`: the
+        models and hosts that answered this turn's LLM calls (LLM.answered_by)."""
         self.say("assistant", reply, via, **({"say": say} if say else {}))
         where = state.get("current_state")
         if where == "DONE" and (state.get("ranked_listings") is not None or
@@ -340,7 +346,7 @@ class LiveBoard:
                                               self.today))  # fmt: skip
         self.busy = False
         self.publish("turn", phase="end", state=where, query=query_facts(state, self.cfg),
-                     timings=state.get("stage_timings") or {})  # fmt: skip
+                     timings=state.get("stage_timings") or {}, answered=answered or [])  # fmt: skip
 
     def error(self, text: str) -> None:
         self.busy = False
@@ -524,13 +530,16 @@ class BrowserChat:
         spoken = via == "voice" and self.narrator is not None
         try:
             self.board.begin_turn(text, via)
+            llm = getattr(self.chat, "llm", None)
+            mark = llm.mark() if llm else None
             if spoken:
                 with self.narrator as narrator:
                     reply, state = self.chat.send(text, on_task=narrator.on_task)
-                self.board.end_turn(reply, state, "voice", say=self.voice.parts(reply))
+                self.board.end_turn(reply, state, "voice", say=self.voice.parts(reply),
+                                    answered=llm.answered_by(mark) if llm else [])  # fmt: skip
             else:
                 reply, state = self.chat.send(text, on_task=self.board.on_task)
-                self.board.end_turn(reply, state)
+                self.board.end_turn(reply, state, answered=llm.answered_by(mark) if llm else [])
         except LLMError as e:
             self.board.error(f"LLM error: {e}")
         except Exception as e:  # noqa: BLE001 - one failed turn must not stop the page
@@ -681,7 +690,7 @@ def run_info(
         listings = f"{len(data.listings)} {SOURCE_WORDS.get(data.source, data.source)} listings"
     v = config["voice"]
     mic_limits = {"min_seconds": v["min_seconds"], "silence_peak": v["silence_peak"]}
-    return {"model": llm.model, "listings": listings, "input": input_mode,
+    return {"model": llm.model, "model_label": llm.label, "listings": listings, "input": input_mode,
             "live": bool(m["live"]), "samples": data.source == "samples",
             "mic": mic_limits if mic else None}  # fmt: skip
 
@@ -737,7 +746,7 @@ def main(argv: list[str] | None = None) -> int:
     chat = BrowserChat(ChatSession(app, args.session, cfg, llm=llm), board, voice)
     page = open_page(cfg, data, llm, "typed", chat, args.port,
                      False if args.no_browser else None, board)  # fmt: skip
-    print(f"model: {llm.model} | listings: {info['listings']}")
+    print(f"model: {llm.label} | listings: {info['listings']}")
     print(f"Open {page.url} (Ctrl+C here to stop)")
     chat.start()
     try:
@@ -747,4 +756,7 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         page.close()
+        saved = chat.chat.save_summary()
+        if saved:
+            print(f"Chat summary saved to {saved}")
     return 0

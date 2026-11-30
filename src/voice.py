@@ -139,6 +139,33 @@ def vocabulary_prompt(names: list[str], max_chars: int) -> str:
     return text[: cut if cut > 0 else max_chars] + "."
 
 
+def correct(text: str, corrections: dict[str, str]) -> str:
+    """Fix card names Whisper keeps mishearing even with the vocabulary prompt
+    (`voice.stt_corrections`, e.g. "New X" -> "Mew ex"): whole phrases, any case."""
+    for heard, meant in corrections.items():
+        text = re.sub(rf"(?<![\w]){re.escape(heard)}(?![\w])", meant, text, flags=re.IGNORECASE)
+    return text
+
+
+def ex_suffix(text: str, names: list[str] | tuple[str, ...]) -> str:
+    """Whisper writes a card's "ex" as "X", sometimes glued to the number: "Charizard X199165"
+    for "Charizard ex 199/165". After a known name, "X" becomes "ex" (not after "Mega":
+    Mega Charizard X is a real card), and six digits right after it become the printed number."""
+    words = {w for n in names for w in re.findall(r"[A-Za-zé']{3,}", n) if w[0].isupper()}
+    if not words:
+        return text
+    alt = "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+
+    def fix(m: re.Match) -> str:
+        before = m.string[max(0, m.start() - 5) : m.start()].lower()
+        if before.endswith(("mega ", "m ")):
+            return m.group(0)
+        return f"{m.group(1)} ex" + (" " if m.group(2) else "")
+
+    text = re.sub(rf"\b({alt}) [xX](\d)?(?![A-Za-z-])", lambda m: fix(m) + (m.group(2) or ""), text)
+    return re.sub(rf"\b({alt}) ex (\d{{3}})(\d{{3}})\b", r"\1 ex \2/\3", text, flags=re.IGNORECASE)
+
+
 class Transcriber:
     """Groq `models.stt` (whisper-large-v3-turbo). If Groq fails, Gemini `models.stt_fallback`
     transcribes the same audio. The plan's local faster-whisper fallback has no Python 3.14
@@ -161,6 +188,8 @@ class Transcriber:
         self.vocabulary = vocabulary_prompt(
             [*v["stt_vocabulary"], *names], int(v["stt_prompt_chars"])
         )
+        self.corrections = dict(v.get("stt_corrections") or {})
+        self.names = [*v["stt_vocabulary"], *names]  # for ex_suffix (empty: no fixes at all)
         self._groq, self._gemini = groq, gemini
 
     def transcribe(self, rec: Recording) -> tuple[str, str]:
@@ -173,7 +202,8 @@ class Transcriber:
                 errors.append(f"{name}: {e}")
                 continue
             if text:
-                return text, name
+                fixed = correct(text, self.corrections)
+                return (ex_suffix(fixed, self.names) if self.corrections else fixed), name
             errors.append(f"{name}: empty transcript")
         raise TranscriptionError("; ".join(errors))
 
@@ -225,6 +255,13 @@ class Clip:
     source: str
     samples: np.ndarray | None = None  # float32 mono
     rate: int = 24000
+
+
+def clip_seconds(clip: Clip) -> float:
+    """How long a clip plays: its samples, or about 2.6 words a second for a system voice."""
+    if clip.samples is not None and clip.rate:
+        return len(clip.samples) / clip.rate
+    return 0.0 if clip.source == "text" else len(clip.text.split()) / 2.6
 
 
 def decode_audio(data: bytes) -> tuple[np.ndarray, int]:
@@ -313,12 +350,16 @@ class Speaker:
     before it, so the answer never talks over the filler. Returns when the audio started.
     `busy` says whether something is playing, so an optional line can be skipped instead of
     queued. Safe to call from the "still working" thread. If the audio device fails, it says
-    why once and goes quiet instead of stopping the chat."""
+    why once and goes quiet instead of stopping the chat.
 
-    def __init__(self, mute: bool = False):
-        self.mute = mute
+    `silent` makes no sound but keeps the timing: each clip "plays" for as long as its audio
+    lasts, so timed runs (H5) wait for a filler exactly as a spoken chat would."""
+
+    def __init__(self, mute: bool = False, silent: bool = False):
+        self.mute, self.silent = mute, silent
         self.error: str | None = None
         self.last_started = 0.0
+        self._until = 0.0  # silent mode: when the current clip would stop playing
         self._playing = False
         self._proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -327,6 +368,9 @@ class Speaker:
         with self._lock:
             self.wait()
             started = self.last_started = time.perf_counter()
+            if self.silent:
+                self._until = started + clip_seconds(clip)
+                return started
             if self.mute or clip.source == "text":
                 return started
             try:
@@ -338,6 +382,8 @@ class Speaker:
 
     @property
     def busy(self) -> bool:
+        if self.silent:
+            return time.perf_counter() < self._until
         if self._proc is not None and self._proc.poll() is None:
             return True
         if self._playing:
@@ -365,6 +411,8 @@ class Speaker:
             engine.runAndWait()
 
     def wait(self) -> None:
+        if self.silent and (left := self._until - time.perf_counter()) > 0:
+            time.sleep(left)
         if self._playing:
             import sounddevice as sd
 
@@ -511,11 +559,12 @@ class VoiceChat:
                     searching.clear()
                 return
             started[name] = now
-            if name == "EVALUATING" and "filler" not in heard:
+            if name == "EVALUATING" and "filler" not in heard and self.fillers:
                 line("filler", self._rotate("filler", self.fillers))
 
         ticker = threading.Thread(target=still_working, daemon=True)
         ticker.start()
+        mark = self.chat.llm.mark()
         try:
             reply, state = self.chat.send(text, on_task=on_task)
         except Exception as e:
@@ -529,6 +578,7 @@ class VoiceChat:
         self.echo(f"assistant: {reply}")
         if self.board:  # on its own thread: card details for the page may take a moment
             threading.Thread(target=self.board.end_turn, args=(reply, state, "voice"),
+                             kwargs={"answered": self.chat.llm.answered_by(mark)},
                              daemon=True).start()  # fmt: skip
         self.voice.last_error = None
         parts = sentences(speakable(reply))
@@ -585,6 +635,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keyboard", action="store_true", help="type instead of talking")
     ap.add_argument("--mute", action="store_true", help="print replies instead of speaking them")
     ap.add_argument(
+        "--silent",
+        action="store_true",
+        help="no sound, but timed as if every line were played (timed runs, H5)",
+    )
+    ap.add_argument(
+        "--no-filler",
+        action="store_true",
+        help="no filler line while the listings are checked (H5's comparison runs)",
+    )
+    ap.add_argument(
         "--audio",
         nargs="+",
         metavar="FILE",
@@ -608,7 +668,7 @@ def main(argv: list[str] | None = None) -> int:
     data = load_data(cfg)
     memory = BuyerMemory(args.db) if args.db else BuyerMemory()
     app = build_graph(cfg, memory=memory, llm=llm, data=data)
-    voice, speaker = Voice(cfg), Speaker(mute=args.mute)
+    voice, speaker = Voice(cfg), Speaker(mute=args.mute, silent=args.silent)
     page = None
     if args.ui:
         info = run_info(cfg, data, llm, "voice")
@@ -626,7 +686,9 @@ def main(argv: list[str] | None = None) -> int:
         model=llm.model,
         board=page.board if page else None,
     )
-    fillers = {c.source for c in vc.fillers}
+    if args.no_filler:
+        vc.fillers = []
+    fillers = {c.source for c in vc.fillers} or {"no filler"}
     if cfg["merchant"]["live"]:
         replay = cfg["merchant"].get("live_replay")
         where = f"live, replaying {Path(replay).name}" if replay else (
@@ -634,7 +696,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         where = f"{len(data.listings)} ({data.source})"
     print(
-        f"model: {llm.model} | listings: {where} | speech: "
+        f"model: {llm.label} | listings: {where} | speech: "
         f"{cfg['models']['stt']} | voice: {voice.name} ({', '.join(sorted(fillers))})"
     )
     if voice.last_error:
@@ -672,26 +734,31 @@ def main(argv: list[str] | None = None) -> int:
 def talk(args: argparse.Namespace, cfg: dict[str, Any], vc: VoiceChat, run) -> int:
     """The conversation loop of main(): the greeting, then a turn per recording or line."""
     vc.start()  # the greeting
-    if args.audio:
-        for path in args.audio:
-            run(Recording.from_file(path))
+    try:
+        if args.audio:
+            for path in args.audio:
+                run(Recording.from_file(path))
+            return 0
+        recorder = PushToTalk(cfg)
+        while True:
+            try:
+                if args.keyboard:
+                    text = input("\nyou: ").strip()
+                    if not text or text.lower() in {"quit", "exit"}:
+                        break
+                    run(typed=text)
+                else:
+                    rec = recorder.record()
+                    if rec is None:
+                        break
+                    run(rec)
+            except EOFError, KeyboardInterrupt:
+                break
         return 0
-    recorder = PushToTalk(cfg)
-    while True:
-        try:
-            if args.keyboard:
-                text = input("\nyou: ").strip()
-                if not text or text.lower() in {"quit", "exit"}:
-                    break
-                run(typed=text)
-            else:
-                rec = recorder.record()
-                if rec is None:
-                    break
-                run(rec)
-        except EOFError, KeyboardInterrupt:
-            break
-    return 0
+    finally:
+        saved = vc.chat.save_summary()
+        if saved:
+            print(f"Chat summary saved to {saved}")
 
 
 def synthesize_requests(config: dict[str, Any], texts: list[str], folder: Path | None = None):

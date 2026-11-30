@@ -418,6 +418,7 @@ function apply(e) {
       } else {
         state.busy = false; state.turnEnd = e.t; state.lastState = e.state;
         if (e.query) state.lastQuery = e.query;
+        state.answered = e.answered || [];
       }
       renderBusy(); renderActivity(); break;
     case "task": {
@@ -437,7 +438,8 @@ function apply(e) {
 function renderInfo() {
   const i = state.info;
   $("run-listings").textContent = i.listings || "—";
-  $("run-model").textContent = i.model || "—";
+  $("run-model").textContent = i.model_label || i.model || "—";
+  $("run-model").title = i.model || "";
   const voice = i.input === "voice";
   $("say").classList.toggle("hidden", voice);
   $("voice-note").classList.toggle("hidden", !voice);
@@ -689,6 +691,9 @@ function renderActivity() {
   if (!state.busy && state.turnEnd) {
     const what = { CONFIRM: "Waiting for a yes or a correction.", CLARIFY: "Waiting for the answer to the question.", SMALLTALK: "Small talk, nothing to search yet." }[state.lastState];
     kids.push(h("p", { class: "turn-total" }, `Last turn took ${secs(state.turnStart, state.turnEnd)}.`, what ? ` ${what}` : ""));
+    if (state.answered && state.answered.length) {
+      kids.push(h("p", { class: "turn-total" }, `Answered by: ${state.answered.join("; ")}`));
+    }
   }
   if (state.lastQuery && state.lastState !== "SMALLTALK") kids.push(requestChips(state.lastQuery));
   box.replaceChildren(...kids);

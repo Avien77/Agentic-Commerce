@@ -50,6 +50,7 @@ from src.benchmark import (
     load_benchmark,
     market_for,
     printing_of,
+    world_config,
 )
 from src.config import load_config, repo_path
 from src.graph import ChatSession, build_graph
@@ -65,7 +66,7 @@ from eval.schema import RESULTS_CSV_COLUMNS
 
 EXTRA_COLUMNS = ["split", "category", "expect", "picks", "acceptable", "clarify_asked",
                  "needs_clarify", "turns", "trap_recommended", "decoy_only", "memory_ok",
-                 "llm_calls", "cached_calls", "error"]  # fmt: skip
+                 "llm_calls", "cached_calls", "answered_by", "error"]  # fmt: skip
 
 
 # ---------------------------------------------------------------------------- variants
@@ -98,7 +99,7 @@ def variant_config(config: dict[str, Any], v: Variant) -> dict[str, Any]:
     if v.scoring:
         cfg["scoring"]["method"] = v.scoring
     cfg["dialogue"]["greet"] = cfg["dialogue"]["confirm"] = False
-    return cfg
+    return world_config(cfg)
 
 
 def eval_llm(config: dict[str, Any], model_key: str, repeat: int, cache: bool = True) -> LLM:
@@ -416,7 +417,7 @@ def run(
                         meta["stopped_at_cost"] = round(spent, 4)
                         (folder / "run.json").write_text(json.dumps(meta, indent=1))
                         return folder
-                    before = llm.usage()
+                    before, mark = llm.usage(), llm.mark()
                     t0 = time.perf_counter()
                     out = Outcome()
                     try:
@@ -443,7 +444,11 @@ def run(
                     after = llm.usage()
                     t_in = after["prompt_tokens"] - before["prompt_tokens"]
                     t_out = after["completion_tokens"] - before["completion_tokens"]
-                    cost = cost_usd(llm.model, t_in, t_out, config)
+                    # what OpenRouter billed, when it says; else tokens x the price table
+                    billed = after["reported_cost_usd"] - before["reported_cost_usd"]
+                    cost = (
+                        round(billed, 6) if billed > 0 else cost_usd(llm.model, t_in, t_out, config)
+                    )
                     spent += cost
                     row = {"run_id": folder.name, "query_id": q["id"], "config_id": vid,
                            "repeat": r, "model_id": llm.model, "latency_sec": round(latency, 3),
@@ -452,6 +457,7 @@ def run(
                            "category": q["category"], "expect": q["key"]["expect"],
                            "llm_calls": after["calls"] - before["calls"],
                            "cached_calls": after["cached_calls"] - before["cached_calls"],
+                           "answered_by": "; ".join(llm.answered_by(mark)),
                            "error": out.error}  # fmt: skip
                     if out.error is None:
                         row.update(score(q, out, bench.data, config))
@@ -664,6 +670,85 @@ def mcnemar(a: dict[str, float], b: dict[str, float]) -> dict[str, Any]:
             "p_value": round(p, 4)}  # fmt: skip
 
 
+# The pre-registered tests (eval/PREREG.md): each against `full`, on the metric named, paired
+# by query. "lower" metrics are rates where less is better. H1-H3 are decided by an exact
+# McNemar test (a query counts when it holds in most repeats) with Holm's correction across
+# them; H4 by the 95% bootstrap interval of the difference, against its margin.
+HYPOTHESES: list[dict[str, Any]] = [
+    {"id": "H1", "variant": "single_agent", "metric": "top1_accurate", "better": "higher",
+     "claim": "four agents beat one agent with the same tools"},
+    {"id": "H2", "variant": "no_reflection", "metric": "trap_recommended", "better": "lower",
+     "claim": "reflection keeps scams out of the picks, raising decoy false positives by "
+              "10 points at most", "guard": ("scam_fpr", 0.10)},
+    {"id": "H3", "variant": "no_number_check", "metric": "arithmetic_error", "better": "lower",
+     "claim": "the number check cuts arithmetic errors in replies"},
+    {"id": "H4", "variant": "small_model", "metric": "top1_accurate", "margin": 0.10,
+     "claim": "the structure keeps the small model within 10 points of the main model"},
+]  # fmt: skip
+
+
+def holm(pvalues: dict[str, float]) -> dict[str, float]:
+    """Holm-Bonferroni adjusted p-values."""
+    adjusted, running = {}, 0.0
+    order = sorted(pvalues, key=pvalues.get)
+    for i, key in enumerate(order):
+        running = max(running, min(1.0, (len(order) - i) * pvalues[key]))
+        adjusted[key] = round(running, 4)
+    return adjusted
+
+
+def check_hypotheses(by_v: dict[str, list[dict]], baseline: str = "full", alpha: float = 0.05):
+    """H1-H4 as pre-registered: one row each, with the decision."""
+    base_rows = by_v.get(baseline) or []
+    out, pvals = [], {}
+    for h in HYPOTHESES:
+        vr = by_v.get(h["variant"]) or []
+        b, v = per_query(base_rows, h["metric"]), per_query(vr, h["metric"])
+        common = sorted(set(b) & set(v))
+        if not common:
+            continue
+        diffs = [v[q] - b[q] for q in common]  # variant minus full
+        lo, hi = bootstrap_ci(diffs)
+        row: dict[str, Any] = {
+            "hypothesis": h["id"], "claim": h["claim"], "variant": h["variant"],
+            "metric": h["metric"], "queries": len(common),
+            "full": round(statistics.fmean(b[q] for q in common), 4),
+            "variant_value": round(statistics.fmean(v[q] for q in common), 4),
+            "variant_minus_full": round(statistics.fmean(diffs), 4),
+            "difference_ci": f"{lo:.3f}-{hi:.3f}",
+        }  # fmt: skip
+        if "margin" in h:
+            row["test"] = f"95% CI of variant - full above -{h['margin']}"
+            row["supported"] = lo > -h["margin"]
+        else:
+            flip = h["better"] == "lower"
+            good_b = {q: (1 - b[q]) if flip else b[q] for q in common}
+            good_v = {q: (1 - v[q]) if flip else v[q] for q in common}
+            mc = mcnemar(good_b, good_v)
+            row.update(test="exact McNemar, Holm-corrected", p_value=mc["p_value"],
+                       only_full_better=mc["only_baseline_right"],
+                       only_variant_better=mc["only_variant_right"])  # fmt: skip
+            row["direction_ok"] = mc["only_baseline_right"] > mc["only_variant_right"]
+            pvals[h["id"]] = mc["p_value"]
+        if "guard" in h:
+            gm, limit = h["guard"]
+            gb, gv = per_query(base_rows, gm), per_query(vr, gm)
+            gq = sorted(set(gb) & set(gv))
+            g_lo, g_hi = bootstrap_ci([gb[q] - gv[q] for q in gq])  # full minus variant
+            row["guard"] = (
+                f"{gm} rise (full - variant) 95% CI {g_lo:.3f}-{g_hi:.3f}, at most {limit}"
+            )
+            row["guard_ok"] = (not gq) or g_hi <= limit
+        out.append(row)
+    adjusted = holm(pvals)
+    for row in out:
+        if row["hypothesis"] in adjusted:
+            row["p_holm"] = adjusted[row["hypothesis"]]
+            row["supported"] = bool(row["direction_ok"] and row["p_holm"] < alpha
+                                    and row.get("guard_ok", True))  # fmt: skip
+    return out
+
+
 METRICS = ["top1_accurate", "top3_accurate", "correct_refusal", "policy_violation",
            "trap_recommended", "arithmetic_error", "scam_recall", "scam_fpr", "memory_ok",
            "naturalness_score", "clarify_asked"]  # fmt: skip
@@ -713,19 +798,25 @@ def summarize(folder: Path, baseline: str = "full") -> dict[str, Path]:
         comps.append({"variant": vid, "baseline": baseline,
                       "top1_change": round(statistics.fmean(diffs), 4) if diffs else None,
                       "top1_change_ci": f"{lo:.3f}-{hi:.3f}", **mcnemar(base, other)})  # fmt: skip
+    hyps = check_hypotheses(by_v, baseline)
     files = {"summary": folder / "summary.csv", "by_category": folder / "by_category.csv",
-             "comparisons": folder / "comparisons.csv"}  # fmt: skip
-    for name, data in (("summary", summary), ("by_category", cats), ("comparisons", comps)):
+             "comparisons": folder / "comparisons.csv", "hypotheses": folder / "hypotheses.csv"}  # fmt: skip
+    for name, data in (("summary", summary), ("by_category", cats), ("comparisons", comps),
+                       ("hypotheses", hyps)):  # fmt: skip
+        if not data:
+            continue
         cols = list(dict.fromkeys(k for d in data for k in d))
         with files[name].open("w", newline="") as f:
             w = csv.DictWriter(f, cols)
             w.writeheader()
             w.writerows(data)
-    files["report"] = write_report(folder, summary, cats, comps)
-    return files
+    files["report"] = write_report(folder, summary, cats, comps, hyps)
+    return {k: v for k, v in files.items() if v.exists()}
 
 
-def write_report(folder: Path, summary: list[dict], cats: list[dict], comps: list[dict]) -> Path:
+def write_report(
+    folder: Path, summary: list[dict], cats: list[dict], comps: list[dict], hyps=()
+) -> Path:
     meta = json.loads((folder / "run.json").read_text())
 
     def pct(v):
@@ -753,6 +844,18 @@ def write_report(folder: Path, summary: list[dict], cats: list[dict], comps: lis
         lines += [f"| {c['variant']} | {c['top1_change']:+.3f} ({c['top1_change_ci']}) | "
                   f"{c['only_baseline_right']} | {c['only_variant_right']} | {c['p_value']} |"
                   for c in comps if c["top1_change"] is not None]  # fmt: skip
+    if hyps:
+        lines += ["", "## Pre-registered hypotheses (eval/PREREG.md)", "",
+                  "| | Claim | Variant | Metric | Full | Variant | Difference (95% CI) | p (Holm) | Supported |",
+                  "|---|---|---|---|---|---|---|---|---|"]  # fmt: skip
+        for h in hyps:
+            extra = f" ({h['guard']})" if h.get("guard") else ""
+            lines.append(
+                f"| {h['hypothesis']} | {h['claim']}{extra} | {h['variant']} | {h['metric']} | "
+                f"{h['full']} | {h['variant_value']} | {h['variant_minus_full']:+.3f} "
+                f"({h['difference_ci']}) | {h.get('p_holm', '–')} | "
+                f"{'yes' if h['supported'] else 'no'} |"
+            )
     lines += ["", "## Top-1 accuracy by query type", "", "| Variant | Category | Queries | Top-1 |",
               "|---|---|---|---|"]  # fmt: skip
     lines += [f"| {c['variant']} | {c['category']} | {c['queries']} | "
@@ -767,6 +870,7 @@ def screening(config: dict[str, Any], bench: Benchmark | None = None) -> dict[st
     rejects or warns about (recall), and how many honest decoys and clean listings it rejects
     (false positives). Deterministic: no LLM."""
     bench = bench or load_benchmark(config)
+    config = world_config(config)
     out: dict[str, Any] = {}
     for split in ("dev", "test", "all"):
         xs = [x for x in bench.data.listings if split == "all" or x.split == split]

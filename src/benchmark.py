@@ -23,6 +23,7 @@ takes any pool and query file in this format.
   listings within `ORACLE_BAND` of the best oracle score.
 """
 
+import copy
 import json
 import random
 from dataclasses import dataclass
@@ -602,6 +603,15 @@ def landed_total(x: CardListing, config: dict[str, Any]) -> float:
         default_shipping_estimate=float(config["pricing"]["default_shipping_estimate"]),
         tax_rate=float(config["pricing"]["default_tax_rate"]),
     ).total  # fmt: skip
+
+
+def world_config(config: dict[str, Any]) -> dict[str, Any]:
+    """config.yaml as the benchmark's price world sees it: one condition curve for every card
+    (`condition_price_multipliers`), so the system judges prices the way the answer key does.
+    The vintage curve (`vintage`) is for real listings only."""
+    cfg = copy.deepcopy(config)
+    cfg["vintage"] = {**(cfg.get("vintage") or {}), "condition_multipliers": None}
+    return cfg
 
 
 def market_for(printing: str, condition: str, config: dict[str, Any]) -> float:

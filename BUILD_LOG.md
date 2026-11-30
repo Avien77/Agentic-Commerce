@@ -1,6 +1,6 @@
 # Build log: Agentic Commerce
 
-**Last updated:** 2026-11-26 · **Branch:** `main` · **Tests:** 157 passing · **Notebooks:** all 11 run top to bottom offline
+**Last updated:** 2026-11-29 · **Branch:** `voice-ui-evaluation` · **Tests:** 177 passing · **Notebooks:** all 11 run top to bottom offline
 
 This file records how the project is built and how it runs, what every file is for, and what changed when. Read it before touching the code.
 
@@ -38,7 +38,7 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 **Run for real (free-tier keys):**
 
 - Gemini and Groq, on the 10 sample queries: 10/10 with both `gemini-3.8-flash` and `gpt-oss-20b`.
-- The voice chat with Groq Whisper, Gemini agents and Edge-TTS, on Edge-TTS recordings of the sample requests, playback muted: 5/5 turns right (see the change log). Gaurav has also tried it with the microphone and speakers. The 5 timed runs for H5 are still to do.
+- The voice chat with Groq Whisper, Gemini agents and Edge-TTS, on Edge-TTS recordings of the sample requests, playback muted: 5/5 turns right (see the change log). Gaurav has also tried it with the microphone and speakers. The 5 timed runs for H5 are done (2026-11-29 entry); before that they were still to do.
 - The new conversation and the live search path with Gemini, replaying the 100-listing scrape (no Apify charge): see the 2026-11-25 entry.
 - The web page on the Mac with Groq agents and the replayed scrape, typed in the page: see the web page entry. Gaurav has used it and confirmed it works (2026-11-26).
 - The page's microphone path on the Mac with real Groq Whisper and Edge-TTS, using recorded speech instead of a live microphone: see the microphone entry.
@@ -49,27 +49,32 @@ Pablo built the shared contracts (config, schemas, state, memory), the determini
 - A paid live search (100 listings, about $1.24 of Apify credit; $3.64 of this month's free credit is left).
 - The first snapshot is scraped (100 listings) but not hand-checked, so without `--live` the agents still search the samples. The problems found in it are fixed in the pipeline; `data/listings.json` hasn't been rebuilt with the fixes yet.
 
+**Built, not run with a key yet:**
+
+- OpenRouter as a third LLM provider (`openrouter:<model id>`, e.g. `deepseek`; `AGENTIC_VIA=openrouter` moves the Gemini models there). Tested with a fake API; needs `OPENROUTER_API_KEY` with credit.
+
 **Not built yet:**
 
-- Red-flag knowledge base grown from 10 to 30–40 entries with source links (tune it on the dev traps only).
 - An answer key for queries on the real snapshot (the runner takes any pool and query file in the benchmark's format).
 
-**Evaluation still to run:**
+**Evaluation still to run** (the order is in `eval/PREREG.md`; commit it first):
 
+- The main-model comparison on the dev split: Gemini 3.8 Flash against DeepSeek V4.1 Flash 1017 (needs credit).
 - The paid runs on the test split (3 repeats), estimated at about $6.60.
 - The judge's check against 20 human ratings.
 - The hand labels for the snapshot (pipeline accuracy on real data).
 - Speech to text on real recorded voices.
-- The 5 timed voice runs (H5).
 
 **Known limits:**
 
 - Sample prices are illustrative placeholders, not market data. Replies say so.
 - Market prices are for ungraded single cards only. Graded cards, lots and non-English printings are out of scope.
-- Gemini's replies run 235–375 characters, about 15–25 seconds of speech, and most repeat that the listings are samples. Fine on screen, long when spoken.
-- TCGdex's Base Set Charizard holo price ($1,001.05) makes ordinary LP and MP Charizards at $400–450 look like 53–57% of market, so they are flagged as suspicious. Either that price or the condition multipliers (LP 0.85, MP 0.70) are too high for vintage cards; to settle in the hand check and threshold tuning.
+- Replies are about 30 words (median, gpt-oss-20b on the dev pilot), about 11 seconds spoken; they were 54 words before 2026-11-29.
+- Played vintage cards: the condition curve for Wizards-era sets (LP 0.62, MP 0.45, HP 0.34) comes from 3 price sources for Base Set and Base Set 2 Charizard; other vintage cards may differ. Fixed the too-cheap flags on honest played Base Set holos (2026-11-29).
 - The Gemini free tier runs out after a day of testing; the agents then answer with the fixed template.
-- Whisper still misspells some card names even with the vocabulary prompt ("Blast Toys", "Mewo"); the intent step has read every one correctly so far.
+- As of 2026-11-26 the Gemini key's project is out of prepaid credit (Gemini answers 402, "Your prepayment credits are depleted"). It won't reset by itself: top up in AI Studio, or run on Groq with `AGENTIC_LLM=judge` (gpt-oss-120b). The web page currently runs that way.
+- Whisper still misspells some card names even with the vocabulary prompt ("Blast Toys", "Mewo"); the intent step has read every one correctly so far. "New X" is now corrected to "Mew ex" (`voice.stt_corrections`).
+- Scams in wording the knowledge base doesn't have: the red-flag check catches some (5 of the 9 test-split scams seen in dev pilots), not all.
 
 ## How it runs
 
@@ -196,7 +201,7 @@ eval/data/ (benchmark, frozen)      python -m src.evaluation run --variants ... 
 |---|---|---|
 | each notebook's setup cell | `LIVE` | `True` = Gemini with your keys; `False` = offline stand-ins |
 | notebook 02 | `SCRAPE`, `TEST_RUN` | run Apify (costs credit); 1 listing per search (10) instead of 10 per search (100) |
-| environment | `AGENTIC_LLM=offline` (or `primary`, `small`, ...) | overrides `llm.active` for everything; the tests set `offline` |
+| environment | `AGENTIC_LLM=offline` (or `primary`, `small`, `judge`, ...) | overrides `llm.active` for everything; the tests set `offline`; `judge` runs the agents on Groq's gpt-oss-120b |
 | environment | `NB_NO_EXPORT=1` | running a notebook doesn't rewrite `src/` (the tests set it) |
 | `config.yaml` | `llm.active`, `llm.fallback` | model for all agents; model used when the quota runs out |
 | `config.yaml` | `data.use_samples` | samples vs the real snapshot |
@@ -367,7 +372,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 
 | File | Purpose | Edit? |
 |---|---|---|
-| `data/red_flags.md` | The scam knowledge base: 10 entries, each with severity, the phrases that trigger it, why it matters and a source. Used for the risk score and the flag explanations. Planned: 30–40 entries with sources. | yes |
+| `data/red_flags.md` | The scam knowledge base: 36 entries in our own words, each with severity, the phrases that trigger it, why it matters and a source link. Keyword matches and the closest entries (Chroma) go to the Merchant's red-flag check, which keeps the ones a listing really shows. Tuned on the dev split only; no phrase may match a test-split scam. | yes |
 | `data/raw/.gitkeep` | Empty file that keeps the `data/raw/` folder in git. Raw scrapes saved there are never committed (they contain listing links and sellers' locations). | no |
 | `data/samples/sample_listings.json` | 24 synthetic listings already in the `CardListing` format: 11 clean, 7 traps (scams), 6 decoys (honest but odd), all in the dev split. The agents search these until `data/listings.json` exists and `data.use_samples` is false. | yes |
 | `data/samples/sample_prices.json` | Illustrative market prices for the 8 sample printings, keyed like `base1-4`, in the same format as `data/prices.json`. Not real market data. | yes |
@@ -375,6 +380,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `eval/data/pool.json` | The benchmark's 100 listings (`CardListing` format, with label, split and why each trap or decoy is one), dated relative to 2026-11-25. Built by notebook 08; frozen. | tool (`build`) |
 | `eval/data/prices.json` | The benchmark's fixed market prices for its 10 printings. | tool (`build`) |
 | `eval/data/queries.json` | The 50 queries: text, category, split, ground truth, scripted clarify answer, and the answer key (expected outcome, acceptable picks, bait traps, oracle scores). | tool (`build`) |
+| `eval/PREREG.md` | The pre-registration of the test-split evaluation: what is frozen, how the main model is chosen on the dev split, the metrics, H1-H5 with their tests (Holm across H1-H3), the judge check, the changes from Plan v2 and the disclosure of test listings seen while tuning. Commit it before the first test run. | yes |
 | `eval/data/memory_scripts.json` | The 5 two-turn conversations for memory, with each turn's answer key. | tool (`build`) |
 | `eval/data/sample_raw_labels.csv` | Hand labels (in scope or why not; card, set, number, variant, condition) for the 28 sample raw listings, for the pipeline evaluation. | yes |
 | `data/samples/sample_queries.json` | 10 buyer requests with the expected outcome (recommend, nothing fits, price check), acceptable top picks and a scripted clarify answer. Used by the tests, notebook 07 and the demo. | yes |
@@ -389,6 +395,7 @@ These are what the graph, the tests and the other notebooks import. All but four
 | `tests/test_utility.py` | Pablo's: the utility formula and persona ranking. |
 | `tests/test_scoring.py` | The 5-part score: deal against the market price, reasons (and none for a suspicious price), trust signals, pickup distance, buyer-type weights, the plan formula option. |
 | `tests/test_policy.py` | Pablo's: budget and risk rejections, the closest rejected listing, the order guards. |
+| `tests/test_red_flags.py` | The red-flag knowledge base: 30–40 complete entries with source links, every dev scam matched, and no phrase matching a test-split scam. |
 | `tests/test_memory.py` | Pablo's: saving and updating a profile, query history. |
 | `tests/test_orchestrator_consumer.py` | Pablo's: the routers and an end-to-end graph run with fake agents. |
 | `tests/test_platform_consumer_fixes.py` | Regression tests for the bugs fixed in review: stated persona vs saved persona, the printing question. |
@@ -454,6 +461,110 @@ Not in git, so they don't appear on GitHub. Created as you work.
 ## Change log
 
 Newest first.
+
+### 2026-11-29 · Who answered, and "Charizard X"
+
+**Why:** step 1 of the plan to finish ("okay do step 1"), and "if we run openrouter, can it show which llm it is using".
+
+**Which model and host answered** (notebooks 00, 08, 10):
+- `LLM.label` names the maker and the host for people ("deepseek-v4.1-flash-1017 · DeepSeek · via OpenRouter, host deepseek", "gemini-3.8-flash · Google · direct", "gpt-oss-120b · OpenAI · on Groq"). The web page's header and the terminal's first line show it; hovering the header shows the exact model id.
+- OpenRouter's reply names the model and the host that really answered; each call now records it (`CallLog.served_by`). `LLM.mark()` and `LLM.answered_by(mark)` list who answered the calls since a mark (cached calls left out).
+- The page shows "Answered by: ..." under each finished turn, and every evaluation row has an `answered_by` column, so a run shows exactly what answered, not only what was asked for.
+
+**"Charizard ex" heard as "Charizard X"** (notebook 09): `ex_suffix` runs after the corrections table. After a known card name, "X" becomes "ex", and six digits right after it become the printed number ("Charizard X199165" -> "Charizard ex 199/165"). "Mega Charizard X" (a real card) and words like "x-ray" stay. Without the vocabulary (the speech-to-text test's other arm) nothing is changed.
+
+**Files:** `src/llm.py`, `src/ui.py`, `src/web/index.html`, `src/voice.py`, `src/graph.py`, `src/evaluation.py`, notebooks 00, 07-10; tests in `tests/test_llm.py`, `tests/test_ui.py`, `tests/test_voice.py`. **Tests:** 177 passing (offline), ruff clean, notebooks match `src/`.
+
+### 2026-11-29 · OpenRouter, the red-flag check, bug fixes, chat summaries, pre-registration
+
+**Why:** "what's left to do in the project, lets do it and if we can use openrouter, lets do that as well". Free tier only for now: Gemini is out of prepaid credit and there is no OpenRouter key yet.
+
+**OpenRouter and the out-of-credit fix** (`src/llm.py`, notebook 00):
+- A 402 ("out of credit") fails at once with where to top up, instead of 3 retries and a fallback on the same account (the page's 71-second wait). See the 2026-11-26 entry below.
+- New provider: a model named `openrouter:<model id>` goes through OpenRouter's API with a JSON Schema for structured replies (nested models written out for Gemini), `require_parameters: true`, a pinned host per model (`openrouter.pin`: DeepSeek's own host, Google AI Studio; no host fallbacks), the reasoning effort from `llm.thinking_level`, and the cost OpenRouter bills recorded per call (`usage()["reported_cost_usd"]`; the evaluation uses it instead of the price table when present).
+- `llm.via: openrouter` (or `AGENTIC_VIA=openrouter`) sends the Gemini models through OpenRouter; Groq models stay on Groq. New model key `deepseek` (DeepSeek V4.1 Flash 1017). Prices for the OpenRouter models are in `evaluation.prices_per_million`. `.env.example` and the README list `OPENROUTER_API_KEY`.
+- To start the web page on OpenRouter, add to `.vscode/launch.json`:
+
+```json
+{ "name": "Web page (DeepSeek via OpenRouter)", "type": "debugpy", "request": "launch", "module": "src",
+  "args": ["--ui"], "cwd": "${workspaceFolder}", "envFile": "${workspaceFolder}/.env",
+  "env": { "AGENTIC_LLM": "deepseek" }, "console": "integratedTerminal" }
+```
+
+**The red-flag check** (notebook 04, `src/agents/merchant.py`, `src/tools/risk.py`):
+- Before: the keep/warn/reject decision came only from keyword matches and the price check; the LLM only explained listings already flagged. A scam in new wording ("premium print") could never be caught, and harmless phrases were flagged.
+- Now (Plan v2 section 5, "keyword rules plus Chroma retrieval"): one LLM call (`check_flags`, tag `flag_check`) reads every candidate with its keyword matches plus the closest red-flag entries from Chroma, says which ones the listing really shows (quoting its words), and writes the warning sentence. The confirmed flags replace the keyword matches in the risk score (`assess(..., text_flags=...)`). If the call fails, the keywords stand. Same number of LLM calls as before (it replaces the explanation call). `no_rag` now means the check sees keyword matches only.
+- `data/red_flags.md`: 10 -> 36 entries in our own words, each with a source link (FTC, Meta's Marketplace safety pages, PayPal's buyer protection, Cardmarket's counterfeit guide and others). Tuned on dev listings only: urgency and stock-photo keywords that fired on honest dev decoys were removed (the check reads context instead). `tests/test_red_flags.py` fails if any keyword appears in a test-split scam; "reproduction" and "indistinguishable" were dropped for that reason.
+- Keyword screening (no LLM): dev scams caught 100% (81% rejected), dev decoys and clean listings rejected 0%. The test split stays at 21% by design.
+
+**Bug fixes:**
+- "Mew ex" heard as "New X": `voice.stt_corrections` fixes it in every transcript (notebook 09); the speech-to-text evaluation's no-vocabulary arm runs without corrections.
+- Modern cards labelled "normal": the identification prompt says ultra rares (ex, V, VMAX, illustration rares, SIRs...) are always holo; the offline stand-in does the same. The identified-card cache key now includes the prompt, so changed prompts identify again (notebook 02).
+- Dev queries C10 and C25 (gpt-oss-20b): "alt art" ended up in the card name (nothing found), and the clarify answer "About $100" was read as a price question. Prompt rules plus code guards (`tidy_intent`, notebook 03): art and rarity words leave the card name, and a price check needs the buyer's own words ("fair", "worth", ...).
+- Long spoken replies: the Humanizer now aims for 2 short sentences, about 35 words (notebook 05).
+- Played vintage cards flagged as too cheap: a steeper condition curve for Wizards-era sets (`vintage` in config.yaml: LP 0.62, MP 0.45, HP 0.34, DMG 0.24), from measured prices (Base Set Charizard LP 0.52, MP 0.36, HP 0.27 of NM; Base Set 2 Charizard LP 0.68, MP 0.47, HP 0.39). Real listings only: the synthetic benchmark keeps its one curve (`benchmark.world_config`), so its frozen answer key still holds.
+
+**Chat summaries** (notebook 07): when a chat ends (quit, Ctrl+C, or the page's server stopping), `ChatSession.save_summary()` writes a 2-4 sentence summary (one LLM call; a rule-based one if that fails) and the whole conversation to `chats/` (`dialogue.summary_dir`, gitignored). Text chat, voice chat and web page all do it.
+
+**Pre-registration** (`eval/PREREG.md`, notebook 08): what is frozen, how the main model is picked on the dev split (Gemini 3.8 Flash against DeepSeek V4.1 Flash 1017), the metrics, H1-H5 with their tests, the judge check, the changes from Plan v2, and the test listings seen while tuning. The runner now computes the registered tests itself: `HYPOTHESES` and `check_hypotheses()` (H1-H3 exact McNemar with Holm's correction, H4 the interval against its 10-point margin) write `hypotheses.csv` and a report section. Commit `eval/PREREG.md` before the first test run.
+
+**Timed voice runs, H5** (notebook 09): `--silent` makes no sound but waits as long as each line would play, so the answer still waits for the filler; `--no-filler` is H5's comparison condition. Ran on the Mac: 5 Edge-TTS requests from the sample queries, each with and without the filler (order alternated), Groq gpt-oss-120b, Whisper, no cached calls; logs and summary in `eval/results/20261129_170000_h5/`.
+
+| Request (as Whisper heard it) | First audio, filler | Answer, filler | Answer, no filler |
+|---|---|---|---|
+| Base Set Charizard under $400 | 1.38 s | 4.75 s | 4.84 s |
+| Pikachu VMAX for my kid, $15 | 1.26 s | 3.59 s | 4.51 s |
+| Base Set "Mewo" under $50 | 1.37 s | 5.89 s | 7.08 s |
+| "Charizard X199165" under $120 | no search | 1.99 s | 2.27 s |
+| Blastoise Base Set, $40 | 1.07 s | 9.39 s | 10.59 s |
+
+The filler brings the first sound forward from a median 4.8 s to 1.3 s; the answer comes at the same time (median 4.75 s with, 4.84 s without), as H5 says. Transcribing took about 0.5 s and the first reply sentence about 0.5 s of Edge-TTS. **Found:** "Charizard ex 199/165" was heard as "Charizard X199165" both times and the turn ended without a search (fixed in the next entry).
+
+**Variant fix found on real data:** making the hand-check sheet, gpt-oss-20b answered `variant: "SIR"` and the schema rejected the whole batch. The prompt now names the allowed values outright, and `ExtractedCard` maps stray words ("SIR", "alt art", "reverse holo") to them instead of failing (`tests/test_pipeline_offline.py`).
+
+**Hand-check sheet:** `data/raw/snapshot_labels.csv` (gitignored: it holds the raw listing ids), 65 listings, 29 pre-filled as in scope by the pipeline with gpt-oss-20b. Fill in `in_scope`, `card_name`, `set_code`, `number`, `variant` and `condition` (both of you on the same 20 rows first), then `python -m src.eval_pipeline score data/raw/snapshot_20261125_154037.json data/raw/snapshot_labels.csv`.
+
+**Report draft:** an editable doc following Plan v2's outline (introduction, system design with a state diagram, data, methods, results, voice, ethics, discussion), with the dev pilots and H5 filled in and the test-split results marked pending: [the report](https://claude.ai/artifact/8tB6fcoEZFysJMQg4FxyP5).
+
+**Free dev pilots on the Mac** (full system, Groq gpt-oss-20b, 26 dev items, 1 repeat):
+
+| | 2026-11-26 | red-flag check | all of the above |
+|---|---|---|---|
+| Top-1 | 58% | 62% | 69% (95% CI 50-85%) |
+| Top-3 | 77% | 73% | 81% |
+| Scams among the picks | 50% | 23% | 23% |
+| Policy violations | 50% | 23% | 23% |
+| Arithmetic errors | 0% | 0% | 0% |
+| Reply words (median / max) | 54 / 95 | 52 / 71 | 30 / 43 |
+
+Every scam still reaching the picks is a test-split listing (dev queries can show test listings). They were seen, so nothing after that targets them; `eval/PREREG.md` lists them. Median time per query (29.7 s) is Groq's free-tier wait, not real speed.
+
+**Files:** `src/llm.py`, `src/agents/{merchant,consumer,humanizer}.py`, `src/tools/{risk,prices,utility}.py`, `src/pipeline.py`, `src/graph.py`, `src/voice.py`, `src/ui.py`, `src/benchmark.py`, `src/evaluation.py`, `src/eval_voice.py` and notebooks 00-05, 07-10; `config.yaml`, `data/red_flags.md`, `.env.example`, `.gitignore`, `README.md`, `docs/decisions.md`; `eval/PREREG.md` and `tests/test_red_flags.py` (new); tests for every change. **Tests:** 175 passing (offline), ruff clean, notebooks match `src/`.
+
+### 2026-11-26 · Out of Gemini credit: fail at once, say what to do, page on Groq
+
+**Why:** the page waited 71.7 s on "Understand the request" and then showed "LLM error: gemini-3.5-flash-lite: rate limit or daily quota reached". The real cause was different. The Gemini key's project is out of prepaid credit, and Gemini answers HTTP 402 with the status `RESOURCE_EXHAUSTED`. The client read that status as a rate limit. So it retried each model 3 times (5 + 10 + 20 s), then switched to `gemini-3.5-flash-lite`, which bills the same account and failed the same way.
+
+**What changed:**
+- `src/llm.py` (notebook 00):
+  - A 402 ("prepayment credits are depleted") now raises the new `OutOfCredit` error at once, with no retries.
+  - The message names the model, where to top up (AI Studio for Gemini, the Groq console for Groq) and the switch to the other provider (`AGENTIC_LLM=judge` for Groq's gpt-oss-120b). The page shows it in the chat.
+  - The fallback model is skipped when it is on the same provider, since it bills the same account. A fallback on another provider still takes over.
+- `tests/test_llm.py`: 2 tests. A 402 is tried once and never retried or sent to the Gemini fallback; a fallback on another provider answers instead.
+- Notebook 00's LLM notes say the same.
+
+**On the Mac:**
+- Checked with one call per model: both Gemini models answer 402. That has no charge.
+- A full search on Groq's gpt-oss-120b took 3.2 s, used 3 calls and 3,544 tokens, and had no errors.
+- The page now runs with `AGENTIC_LLM=judge`. To start it that way from VS Code, add this to `.vscode/launch.json`:
+
+```json
+{ "name": "Web page (Groq)", "type": "debugpy", "request": "launch", "module": "src",
+  "args": ["--ui"], "cwd": "${workspaceFolder}", "envFile": "${workspaceFolder}/.env",
+  "env": { "AGENTIC_LLM": "judge" }, "console": "integratedTerminal" }
+```
+
+**Files:** `src/llm.py`, `notebooks/00_foundation.ipynb`, `tests/test_llm.py`. **Tests:** 159 passing (offline), ruff clean, notebooks match `src/`.
 
 ### 2026-11-26 · Dark theme for the web page
 

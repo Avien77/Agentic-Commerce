@@ -109,12 +109,13 @@ def spoken_audio(text: str, voice_name: str, config: dict[str, Any], synth=None)
 
 
 def transcribers(config: dict[str, Any], bench: Benchmark, groq=None, gemini=None) -> dict:
-    """The voice chat's Transcriber with the vocabulary prompt, and without it."""
+    """The voice chat's Transcriber with the vocabulary prompt and corrections, and without."""
     from src.voice import Transcriber
 
     names = sorted({x.card_name for x in bench.data.listings} | {x.set_name for x in bench.data.listings if x.set_name})  # fmt: skip
     bare = copy.deepcopy(config)
     bare["voice"]["stt_vocabulary"] = []
+    bare["voice"]["stt_corrections"] = {}
     return {"vocabulary": Transcriber(config, groq, gemini, names=names),
             "no_vocabulary": Transcriber(bare, groq, gemini)}  # fmt: skip
 

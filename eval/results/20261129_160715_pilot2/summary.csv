@@ -1,0 +1,2 @@
+variant,model,queries,rows,top1_accurate,top1_accurate_ci,top3_accurate,top3_accurate_ci,policy_violation,policy_violation_ci,trap_recommended,trap_recommended_ci,arithmetic_error,arithmetic_error_ci,scam_recall,scam_recall_ci,scam_fpr,scam_fpr_ci,memory_ok,memory_ok_ci,clarify_asked,clarify_asked_ci,tokens_per_query,cost_per_query_usd,cost_usd
+full,openai/gpt-oss-20b,26,26,0.6154,0.423-0.808,0.7308,0.538-0.885,0.2308,0.077-0.385,0.2308,0.077-0.385,0.0,0.000-0.000,0.881,0.786-0.968,0.5,0.000-1.000,1.0,1.000-1.000,0.0769,0.000-0.192,2820,0.0004,0.0104

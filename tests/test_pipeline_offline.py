@@ -326,3 +326,15 @@ def test_identify_listings_reports_what_was_dropped_before_and_after_the_llm(cfg
     assert stats["listings"] < len(rows)  # fewer listings reached the LLM
     cfg["ingest"]["llm"] = "offline"
     assert identify_listings(cfg, llm, rows[:2], log=None)[2]["model"] == cfg["models"]["offline"]
+
+
+def test_a_stray_variant_word_does_not_fail_the_batch():
+    """gpt-oss-20b answered variant "SIR" on the real snapshot (2026-11-29)."""
+    from src.pipeline import ExtractionBatch
+
+    cards = ExtractionBatch.model_validate({"cards": [
+        {"listing_id": "a", "variant": "SIR"}, {"listing_id": "b", "variant": "Reverse Holo"},
+        {"listing_id": "c", "variant": "alt art"}, {"listing_id": "d", "variant": "shiny?"},
+        {"listing_id": "e", "variant": None}, {"listing_id": "f", "variant": "1st Edition holo"},
+    ]}).cards  # fmt: skip
+    assert [c.variant for c in cards] == ["holo", "reverse", "holo", "unknown", None, "1st edition"]
