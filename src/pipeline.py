@@ -37,12 +37,28 @@ def search_url(city: str, term: str) -> str:
     return f"https://www.facebook.com/marketplace/{city}/search/?query={quote_plus(term)}"
 
 
+def run_record(run: Any) -> dict[str, Any]:
+    """What an Apify run says about itself: id, status, start and end, the events it charged
+    for and its usage in USD. A dict from older apify-client versions, an object from 3.x."""
+    fields = {"id": "id", "status": "status", "started_at": "startedAt",
+              "finished_at": "finishedAt", "charged_event_counts": "chargedEventCounts",
+              "usage_total_usd": "usageTotalUsd"}  # fmt: skip
+    out = {}
+    for snake, camel in fields.items():
+        v = run.get(camel) if isinstance(run, dict) else getattr(run, snake, None)
+        out[snake] = v.isoformat() if hasattr(v, "isoformat") else v
+    return out
+
+
 class MarketplaceScraper:
-    """Runs the Apify Facebook Marketplace actor. Pass `client` to use a fake in tests."""
+    """Runs the Apify Facebook Marketplace actor. Pass `client` to use a fake in tests.
+    `last_run` describes the last search: the Apify run (id, charged events, usage), the
+    search, how many items came back and the file they were saved to."""
 
     def __init__(self, config: dict[str, Any], client=None):
         self.cfg = config
         self._client = client
+        self.last_run: dict[str, Any] = {}
 
     @property
     def client(self):
@@ -85,8 +101,11 @@ class MarketplaceScraper:
         # apify-client 3.x returns a Run object; older versions returned a dict.
         dataset_id = run["defaultDatasetId"] if isinstance(run, dict) else run.default_dataset_id
         items = list(self.client.dataset(dataset_id).iterate_items())
+        self.last_run = {"source": "apify", "actor": s["actor"], "city": city or s["city"],
+                         "terms": terms, "limit": limit, "details": details, "items": len(items),
+                         **run_record(run)}  # fmt: skip
         if save_as:
-            save_raw(self.cfg, items, save_as)
+            self.last_run["file"] = str(save_raw(self.cfg, items, save_as))
         return items
 
 
@@ -97,9 +116,13 @@ class ReplayScraper:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.items = json.loads(self.path.read_text(encoding="utf-8"))
+        self.last_run: dict[str, Any] = {}
 
     def search(self, terms: list[str], limit: int, max_charge_usd: float, **_ignored) -> list[dict]:
-        return self.items[:limit]
+        items = self.items[:limit]
+        self.last_run = {"source": "replay", "file": str(self.path), "terms": terms,
+                         "limit": limit, "items": len(items)}  # fmt: skip
+        return items
 
 
 def save_raw(config: dict[str, Any], items: list[dict], prefix: str) -> Path:
@@ -190,6 +213,50 @@ def miles(a: tuple[float, float], b: tuple[float, float]) -> float:
     return 3958.8 * 2 * math.asin(math.sqrt(h))
 
 
+def raw_title(item: dict) -> str | None:
+    return first(item, "listingTitle", "marketplace_listing_title", "custom_title", "title")
+
+
+def unusable_reason(item: dict, config: dict[str, Any] | None = None) -> str | None:
+    """Why a raw item isn't a real listing (`anonymize` drops it): "sold", "hidden", "no title
+    or id", "no price" or "placeholder price" ($0, or up to `ingest.placeholder_max_price`
+    with a config); None if it is one."""
+    if first(item, "isSold", "is_sold") is True:
+        return "sold"
+    if first(item, "isHidden") is True:
+        return "hidden"
+    if not (raw_title(item) and first(item, "id", "listing_id")):
+        return "no title or id"
+    price = to_price(first(item, "listingPrice", "listing_price", "price"))
+    if price is None:
+        return "no price"
+    floor = float(config["ingest"]["placeholder_max_price"]) if config else 0.0
+    return "placeholder price" if price <= floor else None
+
+
+def trace_items(
+    items: list[dict], config: dict[str, Any]
+) -> tuple[list[dict], list[dict[str, Any]]]:
+    """Anonymize a scrape: (the real listings, one record per item in the order Marketplace
+    returned them: position, listing id, and for the ones that aren't real listings why, with
+    their title and price)."""
+    rows, order = [], []
+    for pos, item in enumerate(items, 1):
+        row = anonymize(item, config)
+        source_id = first(item, "id", "listing_id")
+        rec: dict[str, Any] = {"position": pos,
+                               "listing_id": row["listing_id"] if row else
+                               (anon_id(str(source_id)) if source_id else f"item-{pos}")}  # fmt: skip
+        if row:
+            rows.append(row)
+        else:
+            rec.update(dropped="not a real listing", reason=unusable_reason(item, config),
+                       raw_title=str(raw_title(item) or ""),
+                       price=to_price(first(item, "listingPrice", "listing_price", "price")))  # fmt: skip
+        order.append(rec)
+    return rows, order
+
+
 def anonymize(item: dict, config: dict[str, Any] | None = None) -> dict | None:
     """Map one raw Apify item to the fields we keep (Section 14). Seller details and the
     listing URL are dropped; location is kept at city level, plus the distance from the
@@ -202,14 +269,11 @@ def anonymize(item: dict, config: dict[str, Any] | None = None) -> dict | None:
     locationText.text, location.latitude, listingPhotos, timestamp, isPending, isSold. Older
     snake_case names still work.
     """
-    if first(item, "isSold", "is_sold") is True or first(item, "isHidden") is True:
+    if unusable_reason(item, config):
         return None
     title = first(item, "listingTitle", "marketplace_listing_title", "custom_title", "title")
     price = to_price(first(item, "listingPrice", "listing_price", "price"))
     source_id = first(item, "id", "listing_id")
-    floor = float(config["ingest"]["placeholder_max_price"]) if config else 0.0
-    if not (title and source_id and price) or price <= floor:
-        return None
     desc = first(item, "description.text", "redacted_description.text", "description")
     photos = first(item, "listingPhotos", "listing_photos", "photos")
     primary = first(item, "primaryListingPhoto", "primary_listing_photo")
@@ -369,6 +433,12 @@ def extract_cards(
     return out
 
 
+# what anonymize() keeps from a raw item; the rest of a CardListing comes from the LLM
+ROW_FIELDS = ("listing_id", "raw_title", "raw_description", "price", "location_city",
+              "delivery_type", "has_clear_photo", "photo_count", "listed_at", "distance_miles",
+              "public_meetup", "pending")  # fmt: skip
+
+
 def build_listings(rows: list[dict], extracted: dict[str, dict]) -> list[CardListing]:
     """Merge anonymized rows with the extracted fields. The row's own fields (id, price)
     always win, so the model can never change a price."""
@@ -422,12 +492,15 @@ FOREIGN_TITLE = re.compile(
 NOT_A_NAME = {"ex", "gx", "v", "vmax", "vstar", "lv", "x", "m", "mega", "team", "s", "the", "of"}
 
 
-def prefilter(rows: list[dict], card_name: str | None = None) -> tuple[list[dict], dict[str, int]]:
+def prefilter(
+    rows: list[dict], card_name: str | None = None, reasons: dict[str, str] | None = None
+) -> tuple[list[dict], dict[str, int]]:
     """Drop what the title already shows is out of scope, before any LLM call: graded slabs
     ("PSA 9", not "PSA 10 worthy"), lots and sealed product, non-English cards. For a live
     search (`card_name`), also listings whose title and description never name the card
     (fuzzy, so "Charzard" still counts). Deliberately cautious: anything unclear goes on to
-    the LLM, and the scope filter after it."""
+    the LLM, and the scope filter after it. `reasons` (if given) gets each dropped listing's
+    reason by id."""
     names = [t for t in re.findall(r"[a-z0-9]+", (card_name or "").lower())
              if t not in NOT_A_NAME and len(t) >= 3]  # fmt: skip
     kept, dropped = [], {}
@@ -447,6 +520,8 @@ def prefilter(rows: list[dict], card_name: str | None = None) -> tuple[list[dict
             kept.append(r)
             continue
         dropped[reason] = dropped.get(reason, 0) + 1
+        if reasons is not None:
+            reasons[r["listing_id"]] = reason
     return kept, dropped
 
 
@@ -457,25 +532,41 @@ def ingest_llm(config: dict[str, Any], default: LLM) -> LLM:
 
 
 def identify_listings(
-    config: dict[str, Any], llm: LLM, rows: list[dict], log=print, card_name: str | None = None
+    config: dict[str, Any],
+    llm: LLM,
+    rows: list[dict],
+    log=print,
+    card_name: str | None = None,
+    trace: dict[str, dict] | None = None,
 ) -> tuple[list[CardListing], dict[str, int], dict[str, Any]]:
     """Anonymized rows -> (in-scope listings, dropped counts by reason, stats). The title
     pre-filter (`ingest.prefilter`) drops the obvious cases without an LLM call; the rest is
     identified in parallel batches (`ingest.parallel_calls`), reusing cards identified before
-    (`ingest.identified_cache`), then the scope filter runs."""
+    (`ingest.identified_cache`), then the scope filter runs. `trace` (if given) gets, per
+    listing id, the step it got to: dropped by the title check (and why), or identified (the
+    card read from it, and why it is out of scope, if it is)."""
     ing = config["ingest"]
     pre: dict[str, int] = {}
+    reasons: dict[str, str] = {}
     if ing.get("prefilter", True):
-        rows, pre = prefilter(rows, card_name)
+        rows, pre = prefilter(rows, card_name, reasons)
     model = ingest_llm(config, llm)
     stats: dict[str, Any] = {"model": model.model, "prefiltered": pre}
     cache = IdentifiedCache(config) if model.provider != "offline" else None
     extracted = extract_cards(model, rows, ing["batch_size"], log=log,
                               parallel=int(ing.get("parallel_calls", 1)), cache=cache,
                               stats=stats)  # fmt: skip
-    kept, dropped = apply_scope_filter(build_listings(rows, extracted))
+    built = build_listings(rows, extracted)
+    kept, dropped = apply_scope_filter(built)
     for reason, n in pre.items():
         dropped[reason] = dropped.get(reason, 0) + n
+    if trace is not None:
+        for lid, reason in reasons.items():
+            trace[lid] = {"dropped": "title check", "reason": reason}
+        for x in built:
+            out = scope_reason(x)
+            trace[x.listing_id] = {"card": x.model_dump(exclude=set(ROW_FIELDS)),
+                                   **({"dropped": "out of scope", "reason": out} if out else {})}  # fmt: skip
     return kept, dropped, stats
 
 
@@ -766,7 +857,7 @@ class PriceBook:
     ) -> list[str]:
         """The printings of a card asked for by name and set ("Mewtwo", "Base Set" or "base1"),
         priced from TCGdex now (or within `max_age_h` hours): card keys of the cards in that set
-        with a matching name, exact name first. Without a set, [] (too many printings)."""
+        with that exact name, or if none, a close one. Without a set, [] (too many printings)."""
         if not card_name or not set_ref:
             return []
         sets = self.sets()
@@ -779,9 +870,9 @@ class PriceBook:
         except httpx.HTTPError:
             return []
         hits = [c for c in cards if card_names_match(card_name, c.get("name") or "")]
-        hits.sort(key=lambda c: (c.get("name") or "").casefold() != card_name.casefold())
+        exact = [c for c in hits if (c.get("name") or "").casefold() == card_name.casefold()]
         keys = []
-        for c in hits:
+        for c in exact or hits:  # "Umbreon VMAX" isn't "Umbreon V"
             key = f"{set_id}-{c.get('localId')}"
             if self.fetch(key, max_age_h):
                 keys.append(key)

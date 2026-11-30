@@ -231,3 +231,18 @@ def test_who_answered_is_named(cfg, monkeypatch):
     llm.text(tag="ping", system="", prompt="again")
     assert llm.answered_by(mark) == ["deepseek/deepseek-v4.1-flash-1017 on DeepSeek"]
     assert llm.answered_by(llm.mark()) == []  # nothing since
+
+
+class Fixed(LLM):
+    def _with_retries(self, system, prompt, schema):
+        return "hi", (3, 1)
+
+
+def test_every_call_reaches_on_call_cached_ones_too(tmp_path):
+    """The live evaluation keeps each call through LLM.on_call."""
+    seen = []
+    llm = Fixed(model="gemini-3.8-flash", cache_dir=str(tmp_path))
+    llm.on_call = lambda log, system, prompt, out: seen.append((log.cached, log.prompt_tokens, out))
+    llm.text(tag="ping", system="s", prompt="p")
+    llm.text(tag="ping", system="s", prompt="p")
+    assert seen == [(False, 3, "hi"), (True, 0, "hi")]

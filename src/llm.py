@@ -217,6 +217,9 @@ class LLM:
     fallback: LLM | None = None  # used once the quota for `model` runs out
     route: dict[str, Any] | None = None  # OpenRouter provider routing (see `route_for`)
     vertex: bool = False  # a Gemini model on Vertex AI instead of AI Studio (`llm.via: vertex`)
+    # called after every call, cached and offline ones too: on_call(log, system, prompt, answer);
+    # the live evaluation keeps each call this way (src/eval_live.py)
+    on_call: Callable[[CallLog, str, str, Any], None] | None = None
     calls: list[CallLog] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -287,13 +290,15 @@ class LLM:
             if handler is None:
                 raise LLMError(f"Offline mode has no handler for '{tag}'")
             out = handler(system, prompt)
-            self.calls.append(CallLog(tag, self.model, False, time.perf_counter() - start))
+            self._log(CallLog(tag, self.model, False, time.perf_counter() - start), system, prompt,
+                      out)  # fmt: skip
             return out
 
         key = self._key(system, prompt, schema)
         if self._cache is not None and key in self._cache:
-            self.calls.append(CallLog(tag, self.model, True, 0.0))
-            return self._cache[key]
+            out = self._cache[key]
+            self._log(CallLog(tag, self.model, True, 0.0), system, prompt, out)
+            return out
         try:
             out, tokens = self._with_retries(system, prompt, schema)
         except LLMError as e:
@@ -301,13 +306,20 @@ class LLM:
             # out of credit: only a model on another account (provider) can answer
             other = isinstance(e, OutOfCredit) and fb is not None and fb.provider != self.provider
             if fb is not None and ("quota" in str(e) or other):
-                print(f"[llm] {self.model} is out of quota; using {self.fallback.model}")
-                return self.fallback._call(tag, system, prompt, schema)
+                print(f"[llm] {self.model} is out of quota; using {fb.model}")
+                fb.on_call = fb.on_call or self.on_call
+                return fb._call(tag, system, prompt, schema)
             raise
-        self.calls.append(CallLog(tag, self.model, False, time.perf_counter() - start, *tokens))
+        log = CallLog(tag, self.model, False, time.perf_counter() - start, *tokens)
+        self._log(log, system, prompt, out)
         if self._cache is not None:
             self._cache[key] = out
         return out
+
+    def _log(self, log: CallLog, system: str, prompt: str, out: Any) -> None:
+        self.calls.append(log)
+        if self.on_call is not None:
+            self.on_call(log, system, prompt, out)
 
     def _with_retries(self, system, prompt, schema):
         delay = 5.0

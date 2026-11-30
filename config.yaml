@@ -259,6 +259,15 @@ ui:                          # the local web page (notebook 10): python -m src -
   card_cache: .cache/cards   # rarity, picture and TCGplayer product id per card (TCGdex), fetched once
   market_printings: 3        # printings in the market-value line above the listings
 
+live_eval:                   # the live evaluation (notebook 08, src/eval_live.py)
+  requests: eval/live_requests.json   # the scripted requests, one run each
+  results_dir: eval/results/live      # one folder per run, and runs.csv with a line per run
+  max_turns: 6               # buyer messages per run at most
+  confirm_reply: "yes"       # said to a read-back the script doesn't answer
+  apify_event_prices_usd:    # what the Marketplace actor charges per listing on Apify's Free plan
+    listing: 0.0062          # (pay per event, checked 2026-11-30): $1.24 per 100 listings
+    listing-details: 0.0062  # the description add-on (scrape.include_listing_details)
+
 evaluation:                  # the benchmark and the ablation runner (notebook 08)
   benchmark_dir: eval/data   # pool.json, prices.json, queries.json, memory_scripts.json
   results_dir: eval/results  # one folder per run: results.csv, replies.jsonl, report.md, ...

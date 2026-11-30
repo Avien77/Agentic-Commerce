@@ -118,10 +118,43 @@ class FakeApify:
 def test_scraper_sends_actor_input_and_reads_run_object(cfg, tmp_path):
     cfg["data"]["raw_dir"] = str(tmp_path)
     fake = FakeApify(RAW[:3])
-    items = MarketplaceScraper(cfg, client=fake).search(["pokemon charizard"], 5, 0.5)
+    scraper = MarketplaceScraper(cfg, client=fake)
+    items = scraper.search(["pokemon charizard"], 5, 0.5)
     assert len(items) == 3 and list(tmp_path.glob("snapshot_*.json"))
     assert fake.run_input["startUrls"][0]["url"].startswith("https://www.facebook.com/marketplace/")
     assert fake.run_input["resultsLimit"] == 5 and float(fake.cap) == 0.5
+    run = scraper.last_run  # what the live evaluation keeps about the search
+    assert run["source"] == "apify" and run["items"] == 3 and run["terms"] == ["pokemon charizard"]
+    assert run["file"].endswith(".json") and run["id"] is None  # the fake run has no id
+
+
+def test_run_record_reads_dicts_and_run_objects():
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from src.pipeline import run_record
+
+    old = run_record({"id": "r1", "status": "SUCCEEDED", "chargedEventCounts": {"listing": 3},
+                      "usageTotalUsd": 0.01})  # fmt: skip
+    assert old["id"] == "r1" and old["charged_event_counts"] == {"listing": 3}
+    new = run_record(SimpleNamespace(id="r2", status="SUCCEEDED",
+                                     started_at=datetime(2026, 11, 30, 12, tzinfo=UTC),
+                                     charged_event_counts={"listing": 2}))  # fmt: skip
+    assert new["started_at"] == "2026-11-30T12:00:00+00:00" and new["usage_total_usd"] is None
+
+
+def test_unusable_items_say_why():
+    from src.pipeline import trace_items, unusable_reason
+
+    assert unusable_reason({"id": "1", "listingTitle": "x", "isSold": True}) == "sold"
+    assert unusable_reason({"id": "1", "listingTitle": "x"}) == "no price"
+    assert (
+        unusable_reason({"listingTitle": "x", "listingPrice": {"amount": "5"}}) == "no title or id"
+    )
+    rows, order = trace_items(RAW, {"ingest": {"placeholder_max_price": 1.0},
+                                    "buyer": {"lat": 42.3, "lon": -83.0}})  # fmt: skip
+    assert [o["position"] for o in order] == list(range(1, len(RAW) + 1))
+    assert len(rows) == sum("dropped" not in o for o in order)
 
 
 def test_run_ingest_writes_listings_prices_and_review_sheet(cfg, llm, tmp_path):
