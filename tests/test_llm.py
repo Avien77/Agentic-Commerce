@@ -18,7 +18,7 @@ def test_provider_and_model_choice(cfg, monkeypatch):
     assert provider_for("rules") == "offline"
     monkeypatch.delenv("AGENTIC_LLM")
     llm = make_llm(cfg)
-    assert llm.model == "gemini-3.8-flash" and llm.fallback.model == "gemini-3.5-flash-lite"
+    assert llm.model == cfg["models"]["primary"] and llm.fallback.model == "gemini-3.5-flash-lite"
     monkeypatch.setenv("AGENTIC_LLM", "small")
     assert make_llm(cfg).provider == "groq"
 
@@ -153,9 +153,9 @@ def test_gemini_through_openrouter(cfg, monkeypatch):
     """llm.via: openrouter moves the Gemini models onto OpenRouter (pinned to Google AI Studio);
     Groq models stay on Groq."""
     monkeypatch.setenv("AGENTIC_VIA", "openrouter")
-    llm = make_llm(cfg, "primary")
+    llm = make_llm(cfg, "flash")
     assert llm.model == "openrouter:google/gemini-3.8-flash" and llm.provider == "openrouter"
-    assert llm.route["order"] == ["google-ai-studio"] and llm.fallback is None
+    assert llm.route["order"] == ["google-ai-studio"]
     assert make_llm(cfg, "small").provider == "groq"
     assert provider_for("openrouter:google/gemma-4-31b-it:free") == "openrouter"
 
@@ -164,7 +164,7 @@ def test_gemini_on_vertex(cfg, monkeypatch):
     """llm.via: vertex keeps the Gemini model ids and runs them on Vertex AI (billed to the Cloud
     account, so Cloud credit pays); Groq models stay on Groq; the cache keeps the two apart."""
     monkeypatch.setenv("AGENTIC_VIA", "vertex")
-    llm = make_llm(cfg, "primary")
+    llm = make_llm(cfg, "flash")
     assert llm.model == "gemini-3.8-flash" and llm.provider == "gemini" and llm.vertex
     assert llm.fallback.vertex and llm.label == "gemini-3.8-flash · Google · on Vertex AI"
     assert not make_llm(cfg, "small").vertex
@@ -172,7 +172,7 @@ def test_gemini_on_vertex(cfg, monkeypatch):
     assert direct._key("s", "p", None) != llm._key("s", "p", None)
     monkeypatch.setenv("AGENTIC_VIA", "vertexai")
     with pytest.raises(LLMError, match="must be one of direct, vertex, openrouter"):
-        make_llm(cfg, "primary")
+        make_llm(cfg, "flash")
 
 
 def test_vertex_key_client_and_who_answered(cfg, monkeypatch):
@@ -181,6 +181,8 @@ def test_vertex_key_client_and_who_answered(cfg, monkeypatch):
     monkeypatch.setattr("src.llm.env", lambda name: {"VERTEX_API_KEY": "AQ.test"}.get(name))
     api = gemini_client(vertex=True)._api_client
     assert api.vertexai and "aiplatform.googleapis.com" in api._http_options.base_url
+    api = gemini_client(True, "my-project", "global")._api_client  # Gemini 4: global only
+    assert (api.project, api.location) == ("my-project", "global")
     sent = {}
 
     def generate_content(model, contents, config):
@@ -190,7 +192,8 @@ def test_vertex_key_client_and_who_answered(cfg, monkeypatch):
         return SimpleNamespace(text="ok", parsed=None, usage_metadata=meta)
 
     monkeypatch.setenv("AGENTIC_VIA", "vertex")
-    llm = make_llm(cfg, "primary")
+    llm = make_llm(cfg, "flash")
+    assert (llm.vertex_project, llm.vertex_location) == (cfg["vertex"]["project"], "global")
     llm._cache = None
     llm._client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
     assert llm.text(tag="ping", system="", prompt="hi") == "ok"

@@ -12,15 +12,19 @@ happens in it is kept in the run's own folder, `live_eval.results_dir/<time>_<re
 | prompts.json | the system prompts by hash, each once |
 | steps.jsonl | each graph step and live-search step as it started and ended, with times |
 | listings.csv, listings.jsonl | every scraped item in Marketplace's order: how far it got and why it stopped, what was kept about it (title, description, price, city, distance, listing date, photos, delivery), the card read from it, its market price, risk score and signals, red-flag warning, total, score and its parts, reasons, rank, and whether the reply named it |
-| label_sheet.csv | the same listings in random order, with none of the system's decisions, and blank columns for people to judge: the card, its condition, scam or not, an acceptable buy or not |
 
-`live_eval.results_dir/runs.csv` gets one line per run. Listing links never go into these
-folders (Section 14): `data/raw/<run>_links.csv` (gitignored) has them for the people labelling.
+`live_eval.results_dir/runs.csv` gets one line per run. For the people judging the listings, each
+run also writes one sheet per person (`live_eval.labelers`) and a sheet for their own Marketplace
+search to `live_eval.labels_dir` (gitignored: the sheets have the listing links, Section 14).
+`score` reads them back: the two people's agreement, then the system and two naive baselines
+against their labels, the card identification, and how much of the manual search the scrape
+found. docs/labeling.md says how to fill them in.
 
     uv run python -m src.eval_live plan                     # the requests, what they'd cost
     uv run python -m src.eval_live run --yes                # every request, live (Apify credit)
-    uv run python -m src.eval_live run --only mewtwo_base --yes
+    uv run python -m src.eval_live run --only mewtwo_base --yes --limit 100
     uv run python -m src.eval_live run --replay data/raw/live_20261130_101500.json  # no Apify
+    uv run python -m src.eval_live score eval/results/live/<run folder> ...   # after labelling
 """
 
 import argparse
@@ -29,6 +33,7 @@ import csv
 import hashlib
 import json
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,20 +43,25 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
+from rapidfuzz import fuzz
 
 from src.agents.merchant import make_searching_node, match_reason
-from src.config import ROOT, env, load_config, repo_path
+from src.config import ROOT, load_config, repo_path
+from src.eval_pipeline import same
 from src.evaluation import cost_usd
 from src.graph import ChatSession, build_graph, live_mode
 from src.llm import LLM, CallLog, LLMError, make_llm
 from src.memory import BuyerMemory
 from src.pipeline import (
+    NOT_A_NAME,
     MarketData,
     MarketplaceScraper,
     PriceBook,
     ReplayScraper,
     SourceError,
     anon_id,
+    apify_balance,
+    apify_tokens,
     first,
     load_data,
     real_prices,
@@ -60,7 +70,7 @@ from src.schemas import CardListing, EvaluatedListing
 from src.tools.prices import condition_adjusted
 
 LISTING_COLUMNS = [
-    "position", "listing_id", "step", "why", "raw_title", "raw_description", "price",
+    "search", "position", "listing_id", "step", "why", "raw_title", "raw_description", "price",
     "location_city", "distance_miles", "listed_at", "photo_count", "delivery_type",
     "public_meetup", "pending", "card_name", "set_name", "set_code", "number", "variant",
     "condition", "graded", "language", "is_lot", "confidence", "market_price",
@@ -68,11 +78,17 @@ LISTING_COLUMNS = [
     "risk_signals", "warning", "shipping", "tax", "total", "score", "score_parts", "reasons",
     "rank", "named_in_reply",
 ]  # fmt: skip
-LABEL_COLUMNS = ["listing_id", "raw_title", "raw_description", "price", "location_city",
-                 "listed_at", "photo_count", "is_this_card", "card_name", "set", "number",
-                 "variant", "condition", "graded_or_lot", "scam_or_suspicious",
-                 "acceptable_buy", "note"]  # fmt: skip
-RUNS_COLUMNS = ["run", "request", "mode", "model", "started", "turns", "seconds", "scraped",
+# what a person sees (the request, the listing and its link) and judges (the rest, blank)
+LABEL_COLUMNS = ["request", "listing_id", "link", "raw_title", "price", "location_city",
+                 "listed_at", "photo_count", "raw_description", "single_card", "card_name",
+                 "set", "number", "variant", "condition", "right_card", "scam", "acceptable",
+                 "note"]  # fmt: skip
+JUDGED = ["single_card", "card_name", "set", "number", "variant", "condition", "right_card",
+          "scam", "acceptable", "note"]  # fmt: skip
+COVERAGE_COLUMNS = ["person", "searched_at", "search_text", "rank_on_page", "link", "title",
+                    "price", "right_card", "note"]  # fmt: skip
+RUNS_COLUMNS = ["run", "request", "mode", "via", "model", "apify_account", "started", "turns",
+                "seconds", "scraped",
                 "real_listings", "identified", "matched", "ranked", "rejected", "top_pick",
                 "llm_calls", "input_tokens", "output_tokens", "llm_cost_usd", "apify_cost_usd",
                 "total_cost_usd", "outcome"]  # fmt: skip
@@ -137,15 +153,20 @@ def load_requests(config: dict[str, Any], only: list[str] | None = None) -> list
 
 def apify_item_price(config: dict[str, Any]) -> float:
     """What one scraped listing costs: the actor's events per item on our Apify plan."""
-    return sum(float(v) for v in config["live_eval"]["apify_event_prices_usd"].values())
+    return sum(float(v) for v in config["scrape"]["apify_event_prices_usd"].values())
 
 
-def apify_cost(scrape: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+def apify_cost(
+    scrape: dict[str, Any], config: dict[str, Any], reused: bool = False
+) -> dict[str, Any]:
     """A search's Apify cost: the events the run charged for times their price, or, when the
-    run doesn't say, the items times the price per item. A replay costs nothing."""
+    run doesn't say, the items times the price per item. A replay costs nothing, and so does
+    a search that reuses an earlier scrape of the same session."""
+    if reused:
+        return {"usd": 0.0, "from": "the scrape of an earlier search in this session"}
     if scrape.get("source") != "apify":
         return {"usd": 0.0, "from": "a saved scrape: no Apify run"}
-    prices = config["live_eval"]["apify_event_prices_usd"]
+    prices = config["scrape"]["apify_event_prices_usd"]
     counts = scrape.get("charged_event_counts") or {}
     if counts:
         usd = sum(n * float(prices.get(k, 0.0)) for k, n in counts.items())
@@ -154,21 +175,15 @@ def apify_cost(scrape: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]
     return {"usd": round(usd, 4), "from": "items x price per item"}
 
 
-def apify_balance(client: Any = None) -> dict[str, float] | None:
-    """This month's Apify usage and limit in USD; None without a token or if Apify can't say."""
-    try:
-        if client is None:
-            token = env("APIFY_API_TOKEN", "APIFY_TOKEN")
-            if not token:
-                return None
-            from apify_client import ApifyClient
+def apify_accounts(config: dict[str, Any], clients: list[Any] | None = None) -> list[dict]:
+    """Each Apify account's balance this month, in the order searches use them
+    (`scrape.token_envs`); `left_usd` is None where Apify can't say."""
+    if clients is None:
+        from apify_client import ApifyClient
 
-            client = ApifyClient(token)
-        lim = client.user().limits()
-        used, cap = float(lim.current.monthly_usage_usd), float(lim.limits.max_monthly_usage_usd)
-        return {"used_usd": round(used, 4), "limit_usd": cap, "left_usd": round(cap - used, 4)}
-    except Exception:  # noqa: BLE001 - the balance is a guard, never a reason to crash
-        return None
+        clients = [ApifyClient(t) for t in apify_tokens(config)]
+    return [{"account": n, **(apify_balance(c) or {"left_usd": None})}
+            for n, c in enumerate(clients, 1)]  # fmt: skip
 
 
 def git_state() -> dict[str, Any]:
@@ -199,7 +214,8 @@ def settings(config: dict[str, Any], llm: LLM) -> dict[str, Any]:
         "price_max_age_hours": c["tcgdex"].get("price_max_age_hours"),
         "rag": c["rag"]["enabled"], "risk_reject": c["thresholds"]["risk_reject"],
         "scoring": c["scoring"].get("method"), "confirm": c["dialogue"]["confirm"],
-        "apify_event_prices_usd": c["live_eval"]["apify_event_prices_usd"],
+        "apify_event_prices_usd": c["scrape"]["apify_event_prices_usd"],
+        "apify_accounts": len(apify_tokens(c)),
     }  # fmt: skip
 
 
@@ -287,31 +303,51 @@ def write_jsonl(path: Path, rows: list[dict]) -> None:
         f.writelines(json.dumps(jsonable(r), ensure_ascii=False) + "\n" for r in rows)
 
 
-def label_rows(listings: list[dict], seed: str) -> list[dict]:
-    """The listings people judge: the real ones, in random order (fixed by `seed`), with only
-    what a buyer sees: no step, score, rank or anything else the system decided."""
+def label_rows(listings: list[dict], seed: str, request: str, links: dict[str, str]) -> list[dict]:
+    """The listings people judge: the real ones (the ones the title check or the card reading
+    dropped too, so wrong drops show), in random order (fixed by `seed`), with only what a
+    buyer sees and the link: no step, score, rank or anything else the system decided."""
     real = [r for r in listings if r.get("step") != "not a real listing"]
     random.Random(seed).shuffle(real)
-    keep = ("listing_id", "raw_title", "raw_description", "price", "location_city", "listed_at",
-            "photo_count")  # fmt: skip
-    return [{k: r.get(k) for k in keep} for r in real]
+    keep = ("listing_id", "raw_title", "price", "location_city", "listed_at", "photo_count",
+            "raw_description")  # fmt: skip
+    return [{"request": request, "link": links.get(r["listing_id"], ""),
+             **{k: r.get(k) for k in keep}} for r in real]  # fmt: skip
 
 
-def save_links(search: dict[str, Any], config: dict[str, Any], run_id: str) -> Path | None:
-    """Listing links for the people labelling, in the gitignored raw folder only."""
+def raw_links(search: dict[str, Any]) -> dict[str, str]:
+    """Listing id -> Marketplace link, from the search's raw file (data/raw, gitignored)."""
     path = (search.get("scrape") or {}).get("file")
     if not path or not Path(path).exists():
-        return None
+        return {}
     items = json.loads(Path(path).read_text(encoding="utf-8"))
-    out = repo_path(config["data"]["raw_dir"]) / f"{run_id}_links.csv"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        w.writerow(["listing_id", "url"])
-        for i in items:
-            sid, url = first(i, "id", "listing_id"), first(i, "itemUrl", "listingUrl", "url")
-            if sid and url:
-                w.writerow([anon_id(str(sid)), url])
+    out = {}
+    for i in items:
+        sid, url = first(i, "id", "listing_id"), first(i, "itemUrl", "listingUrl", "url")
+        if sid and url:
+            out[anon_id(str(sid))] = url
+    return out
+
+
+def write_sheets(
+    run_id: str, rows: list[dict], term: str, config: dict[str, Any]
+) -> dict[str, str]:
+    """One sheet per person (`live_eval.labelers`) and one for the manual Marketplace search,
+    in `live_eval.labels_dir` (gitignored, they have links). Never overwrites a filled one."""
+    le = config["live_eval"]
+    folder = repo_path(le["labels_dir"])
+    folder.mkdir(parents=True, exist_ok=True)
+    out = {}
+    for person in le["labelers"]:
+        path = folder / f"{run_id}_{person}.csv"
+        if not path.exists():
+            write_csv(path, rows, LABEL_COLUMNS)
+        out[person] = str(path)
+    path = folder / f"{run_id}_coverage.csv"
+    if not path.exists():
+        blank = [{"search_text": term, "rank_on_page": i} for i in range(1, 21)]
+        write_csv(path, blank, COVERAGE_COLUMNS)
+    out["coverage"] = str(path)
     return out
 
 
@@ -323,12 +359,226 @@ def chat_markdown(run: dict[str, Any], chat: list[dict]) -> str:
     lines = [f"# Live run {run['run']}: {run['request']['id']}", "", head, ""]
     for m in chat:
         who = "Buyer" if m["role"] == "buyer" else "Assistant"
-        meta = "" if m["role"] == "buyer" else (
-            f"  \n<sub>{m['seconds']} s · ended in {m['state']} · {m['llm_calls']} LLM calls, "
-            f"{m['input_tokens']:,} in / {m['output_tokens']:,} out, ${m['llm_cost_usd']:.4f}"
-            f"{' · ' + ', '.join(m['answered_by']) if m.get('answered_by') else ''}</sub>")  # fmt: skip
+        if m["role"] == "buyer":
+            line, voice = m.get("line") or {}, m.get("voice") or {}
+            meta = "".join([
+                f"  \n<sub>line {line['n']}: “{line['say']}”</sub>" if line else "",
+                f"  \n<sub>spoken, heard by {voice.get('stt')} in {voice.get('stt_s')} s</sub>"
+                if voice else "",
+            ])  # fmt: skip
+        elif "seconds" in m:  # a reply (not the greeting)
+            meta = (f"  \n<sub>{m['seconds']} s · ended in {m['state']} · {m['llm_calls']} LLM "
+                    f"calls, {m['input_tokens']:,} in / {m['output_tokens']:,} out, "
+                    f"${m['llm_cost_usd']:.4f}"
+                    f"{' · ' + ', '.join(m['answered_by']) if m.get('answered_by') else ''}</sub>")  # fmt: skip
+        else:
+            meta = ""
         lines += [f"**{who}:** {m['text']}{meta}", ""]
     return "\n".join(lines)
+
+
+def eval_config(config: dict[str, Any], replay: str | Path | None = None,
+                limit: int | None = None) -> dict[str, Any]:  # fmt: skip
+    """The settings a recorded live run uses: live search (or a replay), `limit` listings per
+    search (default `live_eval.listings_per_search`), and no LLM or card-reading cache unless
+    `live_eval.use_cache`, so every call is a real one with its real time and cost."""
+    cfg = copy.deepcopy(config)
+    live_mode(cfg, live=replay is None, replay=str(replay) if replay else None)
+    le = cfg["live_eval"]
+    cfg["merchant"]["live_limit"] = int(limit or le["listings_per_search"])
+    if not le.get("use_cache", False):
+        cfg["llm"]["cache_dir"] = None
+        cfg["ingest"]["identified_cache"] = None
+    return cfg
+
+
+def match_request(text: str, reqs: list[dict]) -> dict | None:
+    """The registered request a buyer message is (same words, case and punctuation aside)."""
+
+    def norm(t: str) -> str:
+        return re.sub(r"[^a-z0-9$]+", " ", t.lower()).strip()
+
+    return next((r for r in reqs if any(norm(x) == norm(text) for x in r["say"])), None)
+
+
+class LiveRecorder:
+    """Keeps a live conversation as it happens (from the scripted runner or the web page) and
+    writes a run folder for it: the messages, every LLM call (`LLM.on_call`), each step's
+    timing and every search's listings, sheets and costs. `save()` writes the folder and starts
+    a new run, so a web page session that searches ten times gives ten folders."""
+
+    def __init__(self, cfg: dict[str, Any], model: LLM, pool: MarketData, *, via: str,
+                 replay: str | Path | None = None, out_root: str | Path | None = None,
+                 apify_clients: list[Any] | None = None):  # fmt: skip
+        self.cfg, self.model, self.pool, self.via = cfg, model, pool, via
+        self.replay, self.apify_clients = replay, apify_clients
+        self.root = Path(out_root or repo_path(cfg["live_eval"]["results_dir"]))
+        self.calls = CallRecorder(cfg)
+        model.on_call = self.calls
+        self._reset()
+
+    def _reset(self) -> None:
+        self.calls.calls, self.calls.prompts = [], {}
+        self.messages: list[dict] = []
+        self.audio: dict[int, tuple[bytes, str]] = {}  # spoken turns: (audio, file extension)
+        self.steps: list[dict] = []
+        self.searches: list[dict] = []
+        self.turn, self._t0, self._mark = 0, 0.0, None
+        self.started = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.t_run = time.perf_counter()
+        self.balance_before = (apify_accounts(self.cfg, self.apify_clients)
+                               if self.replay is None else None)  # fmt: skip
+
+    def note(self, role: str, text: str) -> None:
+        """A message that isn't a turn (the page's greeting)."""
+        self.messages.append({"turn": self.turn, "role": role, "text": text,
+                              "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
+
+    def begin(self, text: str, scripted: bool = False, via: str = "typed") -> None:
+        self.turn += 1
+        self.calls.turn = self.turn
+        self._t0, self._mark = time.perf_counter(), self.model.mark()
+        self.messages.append({"turn": self.turn, "role": "buyer", "text": text, "via": via,
+                              "scripted": scripted, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
+
+    def annotate(self, turn: int | None = None, **info: Any) -> None:
+        """Add to a buyer message (the last one, or turn `turn`): for a spoken test, the line
+        meant, how it was heard, what was understood and the page's timings."""
+        for m in reversed(self.messages):
+            if m["role"] == "buyer" and (turn is None or m["turn"] == turn):
+                m.update(jsonable(info))
+                return
+
+    def attach_audio(self, audio: bytes, ext: str) -> None:
+        self.audio[self.turn] = (audio, ext)
+
+    def last_spoken_turn(self) -> int | None:
+        """The last spoken turn that has no page timings yet."""
+        return next((m["turn"] for m in reversed(self.messages) if m["role"] == "buyer"
+                     and m.get("via") == "voice" and "page" not in m), None)  # fmt: skip
+
+    def on_task(self, name: str, phase: str, info: dict | None = None) -> None:
+        self.steps.append({"turn": self.turn, "step": name, "phase": phase,
+                           "at_s": round(time.perf_counter() - self._t0, 3),
+                           **jsonable(info or {})})  # fmt: skip
+
+    def end(self, reply: str, state: dict[str, Any]) -> None:
+        self.messages.append({
+            "turn": self.turn, "role": "assistant", "text": reply,
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "seconds": round(time.perf_counter() - self._t0, 2),
+            "state": state.get("current_state"), "response_source": state.get("response_source"),
+            "answered_by": self.model.answered_by(self._mark),
+            "stage_seconds": state.get("stage_timings"), **self.calls.totals(self.turn),
+        })  # fmt: skip
+        if state.get("live_search"):
+            self.searches.append(state)
+
+    def error(self, e: Exception) -> None:
+        self.messages.append({"turn": self.turn, "role": "system", "text": f"(error: {e})",
+                              "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
+
+    def request(self, reqs: list[dict] | None = None) -> dict:
+        """The registered request of this run: its first buyer message word for word, or its
+        first search's card and set (spoken requests are never word for word). Otherwise one
+        named after the search, or the first message."""
+        first_said = next((m["text"] for m in self.messages if m["role"] == "buyer"), "")
+        found = match_request(first_said, reqs or [])
+        q = self.searches[0].get("parsed_query") if self.searches else None
+        if found is None and q is not None and q.card_name:
+            from src.eval_spoken import request_for_query
+
+            found = request_for_query(q, self.cfg, reqs or [])
+        if found:
+            return found
+        named = f"{q.card_name} {q.set_code or ''}" if q is not None and q.card_name else first_said
+        slug = re.sub(r"[^a-z0-9]+", "_", named.lower()).strip("_")[:40] or "chat"
+        return {"id": f"{self.via}_{slug}", "say": [first_said], "registered": False}
+
+    def save(self, req: dict | None = None, outcome: str = "done") -> Path:
+        """Write the run folder (see the module docstring) and start the next run."""
+        cfg, pool = self.cfg, self.pool
+        req = req or self.request(load_requests(cfg) if repo_path(
+            cfg["live_eval"]["requests"]).exists() else [])  # fmt: skip
+        run_id = stem = f"{time.strftime('%Y%m%d_%H%M%S')}_{req['id']}"
+        for n in range(2, 100):  # two runs in the same second get their own folders
+            if not (self.root / run_id).exists():
+                break
+            run_id = f"{stem}_{n}"
+        out = self.root / run_id
+        out.mkdir(parents=True)
+        listings, search_info = [], []
+        for n, st in enumerate(self.searches, 1):  # the first is the one people label
+            live = st["live_search"]
+            recs = [{"search": n, **r} for r in listing_records(st, pool, cfg)]
+            listings += recs
+            request_text = " / ".join(req["say"])
+            sheets = (write_sheets(run_id, label_rows(recs, run_id, request_text, raw_links(live)),
+                                   live.get("term") or "", cfg)
+                      if n == 1 else None)  # fmt: skip
+            search_info.append({
+                "term": live.get("term"), "query": jsonable(st.get("parsed_query")),
+                "scrape": dict(live.get("scrape") or {}),
+                "apify_cost": apify_cost(live.get("scrape") or {}, cfg, bool(live.get("reused"))),
+                "reused_scrape": bool(live.get("reused")), "label_sheets": sheets,
+                "funnel": {"scraped": live.get("scraped"), "real_listings": live.get("usable"),
+                           "past_title_check": (live.get("identify") or {}).get("listings"),
+                           "identified_in_scope": live.get("kept"),
+                           "matched_request": len(st.get("candidate_listings") or []),
+                           "ranked": len(st.get("ranked_listings") or []),
+                           "rejected": len(st.get("rejected_listings") or [])},
+                "dropped": live.get("dropped"), "identify": live.get("identify"),
+                "seconds": {k: live.get(k) for k in ("scrape_s", "identify_s", "price_s",
+                                                     "seconds")},
+                "stage_seconds": st.get("stage_timings"),
+                "unpriced": live.get("unpriced"), "set_fixed": live.get("set_fixed"),
+                "name_mismatch": live.get("name_mismatch"),
+                "market_keys": live.get("market_keys"),
+                "relaxed_filters": st.get("relaxed_filters"),
+                "picks": [r["listing_id"] for r in sorted(recs, key=lambda r: r.get("rank") or 999)
+                          if r.get("named_in_reply")],  # the top pick first
+                "reply": st.get("final_response"),
+            })  # fmt: skip
+        if not self.searches and outcome == "done":
+            outcome = "no search ran"
+        balance_after = apify_accounts(cfg, self.apify_clients) if self.replay is None else None
+        t = self.calls.totals()
+        apify_usd = round(sum(s["apify_cost"]["usd"] for s in search_info), 4)
+        top = next((r for r in listings if r.get("rank") == 1), None)
+        mode = "replay" if self.replay else "live"
+        voice = None
+        if any(m["role"] == "buyer" and ("line" in m or "voice" in m) for m in self.messages):
+            from src.eval_spoken import write_voice  # a spoken test
+
+            voice = write_voice(out, run_id, self.messages, self.audio, cfg)
+        run = {
+            "run": run_id, "started": self.started, "mode": mode, "via": self.via,
+            "replay_file": str(self.replay) if self.replay else None, "request": req,
+            "outcome": outcome, "git": git_state(), "settings": settings(cfg, self.model),
+            "searches": search_info,
+            "top_pick": top and {k: top.get(k) for k in ("listing_id", "raw_title", "total",
+                                                           "market_for_condition", "score")},
+            "apify_balance": {"before": self.balance_before, "after": balance_after},
+            "totals": {"turns": len([m for m in self.messages if m["role"] == "buyer"]),
+                       "seconds": round(time.perf_counter() - self.t_run, 2), **t,
+                       "apify_cost_usd": apify_usd,
+                       "total_cost_usd": round(t["llm_cost_usd"] + apify_usd, 4)},
+            "llm_by_step": by_step(self.calls.calls),
+            "voice": voice,
+        }  # fmt: skip
+        (out / "run.json").write_text(json.dumps(jsonable(run), indent=1, ensure_ascii=False),
+                                      encoding="utf-8")  # fmt: skip
+        write_jsonl(out / "chat.jsonl", self.messages)
+        (out / "chat.md").write_text(chat_markdown(run, self.messages), encoding="utf-8")
+        write_jsonl(out / "llm_calls.jsonl", self.calls.calls)
+        (out / "prompts.json").write_text(json.dumps(self.calls.prompts, indent=1,
+                                                     ensure_ascii=False), encoding="utf-8")  # fmt: skip
+        write_jsonl(out / "steps.jsonl", self.steps)
+        write_jsonl(out / "listings.jsonl", listings)
+        write_csv(out / "listings.csv", listings, LISTING_COLUMNS)
+        add_to_index(out.parent / "runs.csv", run, search_info)
+        self._reset()
+        return out
 
 
 def run_request(
@@ -341,27 +591,16 @@ def run_request(
     data: MarketData | None = None,
     scraper: Any = None,
     pricebook: PriceBook | None = None,
-    apify_client: Any = None,
+    apify_clients: list[Any] | None = None,
+    limit: int | None = None,
 ) -> Path:
     """One scripted conversation with the whole system, searching live (or `replay`ing a saved
-    scrape), with everything kept in a new folder under `out_root`. Returns the folder."""
-    cfg = copy.deepcopy(config)
-    live_mode(cfg, live=replay is None, replay=str(replay) if replay else None)
+    scrape) for `limit` listings (default `live_eval.listings_per_search`), with everything kept
+    in a new folder under `out_root`. Returns the folder."""
+    cfg = eval_config(config, replay, limit)
     le = cfg["live_eval"]
-    started = time.strftime("%Y-%m-%d %H:%M:%S")
-    root = Path(out_root or repo_path(le["results_dir"]))
-    run_id = stem = f"{time.strftime('%Y%m%d_%H%M%S')}_{req['id']}"
-    for n in range(2, 100):  # two runs in the same second get their own folders
-        if not (root / run_id).exists():
-            break
-        run_id = f"{stem}_{n}"
-    out = root / run_id
-    out.mkdir(parents=True)
-
     model = llm or make_llm(cfg)
     model.fallback = None  # a run never changes models halfway (eval/PREREG.md)
-    recorder = CallRecorder(cfg)
-    model.on_call = recorder
     pool = data or load_data(cfg)
     if scraper is None:
         scraper = ReplayScraper(replay) if replay else MarketplaceScraper(cfg)
@@ -371,13 +610,12 @@ def run_request(
     node = make_searching_node(pool, cfg, live=True, llm=model, scraper=scraper, pricebook=book)
     memory = BuyerMemory(Path(tempfile.mkdtemp()) / "buyer.sqlite")  # no earlier chats
     app = build_graph(cfg, memory=memory, llm=model, data=pool, searching_node=node)
-    chat = ChatSession(app, f"live-{run_id}", cfg, llm=model, greet=False)
-    balance_before = apify_balance(apify_client) if replay is None else None
-
-    messages, steps, searches = [], [], []
+    chat = ChatSession(app, f"live-{req['id']}", cfg, llm=model, greet=False)
+    rec = LiveRecorder(cfg, model, pool, via="script", replay=replay, out_root=out_root,
+                       apify_clients=apify_clients)  # fmt: skip
     script = list(req["say"])
-    outcome, t_run = "done", time.perf_counter()
-    for turn in range(1, int(le["max_turns"]) + 1):
+    outcome = "done"
+    for _ in range(int(le["max_turns"])):
         if script:
             text, scripted = script.pop(0), True
         elif chat.stage == "confirm":
@@ -389,94 +627,15 @@ def run_request(
             break
         else:
             break
-        recorder.turn = turn
-        t0 = time.perf_counter()
-        messages.append({"turn": turn, "role": "buyer", "text": text, "scripted": scripted,
-                         "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
-
-        def on_task(name: str, phase: str, info: dict, turn: int = turn, t0: float = t0) -> None:
-            steps.append({"turn": turn, "step": name, "phase": phase,
-                          "at_s": round(time.perf_counter() - t0, 3), **jsonable(info)})  # fmt: skip
-
-        mark = model.mark()
+        rec.begin(text, scripted=scripted)
         try:
-            reply, state = chat.send(text, on_task=on_task)
+            reply, state = chat.send(text, on_task=rec.on_task)
         except (LLMError, SourceError) as e:
             outcome = f"error: {e}"
-            messages.append({"turn": turn, "role": "system", "text": f"(error: {e})",
-                             "at": time.strftime("%Y-%m-%dT%H:%M:%S")})  # fmt: skip
+            rec.error(e)
             break
-        messages.append({
-            "turn": turn, "role": "assistant", "text": reply,
-            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "seconds": round(time.perf_counter() - t0, 2),
-            "state": state.get("current_state"), "response_source": state.get("response_source"),
-            "answered_by": model.answered_by(mark), "stage_seconds": state.get("stage_timings"),
-            **recorder.totals(turn),
-        })  # fmt: skip
-        if state.get("live_search"):
-            searches.append(state)
-    seconds = round(time.perf_counter() - t_run, 2)
-
-    listings, search_info = [], []
-    for st in searches:
-        live = st["live_search"]
-        recs = listing_records(st, pool, cfg)
-        listings += recs
-        cost = apify_cost(live.get("scrape") or {}, cfg)
-        links = save_links(live, cfg, run_id)
-        search_info.append({
-            "term": live.get("term"), "query": jsonable(st.get("parsed_query")),
-            "scrape": {k: v for k, v in (live.get("scrape") or {}).items()},
-            "apify_cost": cost, "links_file": str(links) if links else None,
-            "funnel": {"scraped": live.get("scraped"), "real_listings": live.get("usable"),
-                       "past_title_check": (live.get("identify") or {}).get("listings"),
-                       "identified_in_scope": live.get("kept"),
-                       "matched_request": len(st.get("candidate_listings") or []),
-                       "ranked": len(st.get("ranked_listings") or []),
-                       "rejected": len(st.get("rejected_listings") or [])},
-            "dropped": live.get("dropped"), "identify": live.get("identify"),
-            "seconds": {k: live.get(k) for k in ("scrape_s", "identify_s", "price_s", "seconds")},
-            "stage_seconds": st.get("stage_timings"),
-            "unpriced": live.get("unpriced"), "set_fixed": live.get("set_fixed"),
-            "name_mismatch": live.get("name_mismatch"), "market_keys": live.get("market_keys"),
-            "relaxed_filters": st.get("relaxed_filters"),
-            "picks": [r["listing_id"] for r in sorted(recs, key=lambda r: r.get("rank") or 999)
-                      if r.get("named_in_reply")],  # the top pick first
-            "reply": st.get("final_response"),
-        })  # fmt: skip
-    if not searches and outcome == "done":
-        outcome = "no search ran"
-    balance_after = apify_balance(apify_client) if replay is None else None
-    t = recorder.totals()
-    apify_usd = round(sum(s["apify_cost"]["usd"] for s in search_info), 4)
-    top = next((r for r in listings if r.get("rank") == 1), None)
-    run = {
-        "run": run_id, "started": started, "mode": "replay" if replay else "live",
-        "replay_file": str(replay) if replay else None, "request": req, "outcome": outcome,
-        "git": git_state(), "settings": settings(cfg, model), "searches": search_info,
-        "top_pick": top and {k: top.get(k) for k in ("listing_id", "raw_title", "total",
-                                                       "market_for_condition", "score")},
-        "apify_balance": {"before": balance_before, "after": balance_after},
-        "totals": {"turns": len([m for m in messages if m["role"] == "buyer"]),
-                   "seconds": seconds, **t, "apify_cost_usd": apify_usd,
-                   "total_cost_usd": round(t["llm_cost_usd"] + apify_usd, 4)},
-        "llm_by_step": by_step(recorder.calls),
-    }  # fmt: skip
-
-    (out / "run.json").write_text(json.dumps(jsonable(run), indent=1, ensure_ascii=False),
-                                  encoding="utf-8")  # fmt: skip
-    write_jsonl(out / "chat.jsonl", messages)
-    (out / "chat.md").write_text(chat_markdown(run, messages), encoding="utf-8")
-    write_jsonl(out / "llm_calls.jsonl", recorder.calls)
-    (out / "prompts.json").write_text(json.dumps(recorder.prompts, indent=1, ensure_ascii=False),
-                                      encoding="utf-8")  # fmt: skip
-    write_jsonl(out / "steps.jsonl", steps)
-    write_jsonl(out / "listings.jsonl", listings)
-    write_csv(out / "listings.csv", listings, LISTING_COLUMNS)
-    write_csv(out / "label_sheet.csv", label_rows(listings, run_id), LABEL_COLUMNS)
-    add_to_index(out.parent / "runs.csv", run, search_info)
-    return out
+        rec.end(reply, state)
+    return rec.save(req, outcome)
 
 
 def by_step(calls: list[dict]) -> dict[str, dict[str, Any]]:
@@ -500,7 +659,10 @@ def add_to_index(path: Path, run: dict[str, Any], searches: list[dict]) -> None:
     """One line per run in runs.csv."""
     t, f = run["totals"], (searches[-1]["funnel"] if searches else {})
     row = {"run": run["run"], "request": run["request"]["id"], "mode": run["mode"],
-           "model": run["settings"]["model"], "started": run["started"], "turns": t["turns"],
+           "via": run.get("via"),
+           "model": run["settings"]["model"],
+           "apify_account": (searches[-1]["scrape"].get("account") if searches else None),
+           "started": run["started"], "turns": t["turns"],
            "seconds": t["seconds"], "scraped": f.get("scraped"),
            "real_listings": f.get("real_listings"), "identified": f.get("identified_in_scope"),
            "matched": f.get("matched_request"), "ranked": f.get("ranked"),
@@ -519,29 +681,342 @@ def add_to_index(path: Path, run: dict[str, Any], searches: list[dict]) -> None:
         w.writerow(row)
 
 
-def plan(config: dict[str, Any], reqs: list[dict], apify_client: Any = None) -> dict[str, Any]:
-    """What running these requests live would cost on Apify, and what's left this month."""
-    per_search = round(int(config["merchant"]["live_limit"]) * apify_item_price(config), 4)
-    return {"requests": [r["id"] for r in reqs], "per_search_usd": per_search,
+def plan(
+    config: dict[str, Any],
+    reqs: list[dict],
+    apify_clients: list[Any] | None = None,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """What running these requests live would cost on Apify, what each account has left this
+    month, and how many searches that pays for (a search runs on one account)."""
+    n = int(limit or config["live_eval"]["listings_per_search"])
+    per_search = round(n * apify_item_price(config), 4)
+    accounts = apify_accounts(config, apify_clients)
+    known = [a["left_usd"] for a in accounts if a["left_usd"] is not None]
+    return {"requests": [r["id"] for r in reqs], "listings_per_search": n,
+            "per_search_usd": per_search,
             "cap_per_search_usd": config["merchant"]["live_max_charge_usd"],
             "total_usd": round(per_search * len(reqs), 4),
-            "apify": apify_balance(apify_client)}  # fmt: skip
+            "apify": {"accounts": accounts, "left_usd": round(sum(known), 4) if known else None,
+                      "searches_paid_for": sum(int(x // per_search) for x in known)
+                      if known else None}}  # fmt: skip
+
+
+# ------------------------------------------------------------- scoring against people's labels
+YES, NO = {"yes", "y", "1", "true", "x"}, {"no", "n", "0", "false"}
+QUESTIONS = ["single_card", "right_card", "scam", "acceptable"]
+
+
+def answer(value: str | None, field: str) -> str:
+    """A person's answer, tidied: yes/no questions as "yes" or "no", scam as "no",
+    "suspicious" or "yes"; other fields as written; "" when blank."""
+    t = (value or "").strip()
+    low = t.casefold()
+    if not t:
+        return ""
+    if field == "scam":
+        if low in YES or low == "scam":
+            return "yes"
+        if low in NO:
+            return "no"
+        return "suspicious" if low.startswith(("sus", "maybe", "unsure", "?")) else low
+    if field in QUESTIONS:
+        return "yes" if low in YES else "no" if low in NO else low
+    return t
+
+
+def read_labels(run_id: str, config: dict[str, Any]) -> dict[str, dict[str, dict[str, str]]]:
+    """Person -> listing id -> their answers, from their filled sheet (unanswered rows left out)."""
+    le = config["live_eval"]
+    folder = repo_path(le["labels_dir"])
+    out: dict[str, dict[str, dict[str, str]]] = {}
+    for person in le["labelers"]:
+        path = folder / f"{run_id}_{person}.csv"
+        if not path.exists():
+            continue
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = {r["listing_id"]: {k: answer(r.get(k), k) for k in JUDGED}
+                    for r in csv.DictReader(f)}  # fmt: skip
+        rows = {k: v for k, v in rows.items() if any(v[q] for q in QUESTIONS)}
+        if rows:
+            out[person] = rows
+    return out
+
+
+def kappa(a: list[str], b: list[str]) -> float | None:
+    """Cohen's kappa: agreement beyond chance between two people (1 = always the same)."""
+    n = len(a)
+    if not n:
+        return None
+    po = sum(x == y for x, y in zip(a, b, strict=True)) / n
+    pe = sum((a.count(c) / n) * (b.count(c) / n) for c in set(a) | set(b))
+    return 1.0 if pe == 1 else round((po - pe) / (1 - pe), 3)
+
+
+def agreement(labels: dict[str, dict[str, dict[str, str]]]) -> dict[str, Any]:
+    """How often the first two people gave the same answer to each yes/no question."""
+    people = list(labels)
+    out: dict[str, Any] = {"people": people}
+    if len(people) < 2:
+        return out
+    a, b = labels[people[0]], labels[people[1]]
+    both = sorted(set(a) & set(b))
+    out["both_labelled"] = len(both)
+    for q in QUESTIONS:
+        pairs = [(a[i][q], b[i][q]) for i in both if a[i][q] and b[i][q]]
+        same_share = sum(x == y for x, y in pairs) / len(pairs) if pairs else None
+        out[q] = {"n": len(pairs), "agree": round(same_share, 3) if pairs else None,
+                  "kappa": kappa([x for x, _ in pairs], [y for _, y in pairs])}  # fmt: skip
+    return out
+
+
+def consensus(
+    labels: dict[str, dict[str, dict[str, str]]],
+) -> tuple[dict[str, dict[str, str]], list[dict[str, str]]]:
+    """Listing id -> the answers everyone who answered gave ("?" where they differ), and the
+    disagreements on the yes/no questions, for the people to talk over."""
+    truth: dict[str, dict[str, str]] = {}
+    disputed = []
+    for lid in sorted({i for rows in labels.values() for i in rows}):
+        rec = {}
+        for f in JUDGED[:-1]:  # not the note
+            vals = {rows[lid][f] for rows in labels.values() if lid in rows and rows[lid][f]}
+            if len({v.casefold() for v in vals}) > 1:
+                rec[f] = "?"
+                if f in QUESTIONS:
+                    disputed.append({"listing_id": lid, "question": f,
+                                     **{p: rows.get(lid, {}).get(f, "")
+                                        for p, rows in labels.items()}})  # fmt: skip
+            else:
+                rec[f] = next(iter(vals), "")
+        truth[lid] = rec
+    return truth, disputed
+
+
+def names_card(title: str, card_name: str) -> bool:
+    """The title names the card: every word of its name (not "ex", "V", "VMAX"...), spelled
+    roughly. What a buyer scanning search results would go by."""
+    words = re.findall(r"[a-z0-9]+", title.lower())
+    names = [t for t in re.findall(r"[a-z0-9]+", card_name.lower())
+             if t not in NOT_A_NAME and len(t) >= 3]  # fmt: skip
+    return bool(names) and all(any(fuzz.ratio(n, w) >= 80 for w in words) for n in names)
+
+
+def judged(lid: str | None, truth: dict[str, dict[str, str]]) -> dict[str, Any] | None:
+    if lid is None:
+        return None
+    t = truth.get(lid, {})
+    return {"listing_id": lid, **{q: t.get(q) or "unlabelled" for q in QUESTIONS[1:]}}
+
+
+def picks_verdict(ids: list[str], truth: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """The system's (or a baseline's) picks against the labels: is the first one an
+    acceptable buy, is any, and is any a scam (or suspicious) or the wrong card."""
+    t = [truth.get(i, {}) for i in ids]
+    return {
+        "picks": [judged(i, truth) for i in ids],
+        "top1_acceptable": t[0].get("acceptable") == "yes" if t else None,
+        "any_acceptable": any(x.get("acceptable") == "yes" for x in t) if t else None,
+        "scam_among_picks": any(x.get("scam") in ("yes", "suspicious") for x in t),
+        "wrong_card_among_picks": any(x.get("right_card") == "no" for x in t),
+    }
+
+
+def id_accuracy(real: list[dict], truth: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """The card the system read from each listing against what the people say it is, on the
+    listings both call a single card."""
+    hits: dict[str, list[bool]] = {f: [] for f in ("card_name", "set", "number", "variant",
+                                                   "condition")}  # fmt: skip
+    for r in real:
+        t = truth.get(r["listing_id"], {})
+        if t.get("single_card") != "yes" or not r.get("card_name"):
+            continue
+        for f, results in hits.items():
+            want = t.get(f) or ""
+            if not want or want == "?":
+                continue
+            if f == "set":
+                got = [str(r.get("set_code") or ""), str(r.get("set_name") or "")]
+                ok = any(g.casefold() == want.casefold() or
+                         (g and fuzz.ratio(g.casefold(), want.casefold()) >= 90) for g in got)  # fmt: skip
+            else:
+                ok = same(f, want, r.get(f))
+            results.append(ok)
+    return {f: {"n": len(v), "right": round(sum(v) / len(v), 3) if v else None}
+            for f, v in hits.items()}  # fmt: skip
+
+
+def item_id(link: str) -> str | None:
+    """The Marketplace item number in a link (or a bare number)."""
+    m = re.search(r"/item/(\d+)", link or "") or re.fullmatch(r"\s*(\d+)\s*", link or "")
+    return m.group(1) if m else None
+
+
+def coverage(run_id: str, config: dict[str, Any], scraped: set[str],
+             url_to_id: dict[str, str]) -> dict[str, Any] | None:  # fmt: skip
+    """The manual Marketplace search against the scrape: of the listings of the requested card
+    a person found by hand, how many the scrape had too."""
+    path = repo_path(config["live_eval"]["labels_dir"]) / f"{run_id}_coverage.csv"
+    if not path.exists():
+        return None
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = [r for r in csv.DictReader(f) if (r.get("link") or "").strip()]
+    if not rows:
+        return None
+    seen = []
+    for r in rows:
+        link = r["link"].strip()
+        lid = url_to_id.get(link) or (anon_id(i) if (i := item_id(link)) else None)
+        seen.append({"listing_id": lid, "rank_on_page": r.get("rank_on_page"),
+                     "right_card": answer(r.get("right_card"), "right_card"),
+                     "in_scrape": lid in scraped, "person": r.get("person")})  # fmt: skip
+    wanted = [x for x in seen if x["right_card"] == "yes"]
+    found = sum(x["in_scrape"] for x in wanted)
+    return {"manual_listings": len(seen), "manual_right_card": len(wanted),
+            "also_in_scrape": found,
+            "coverage": round(found / len(wanted), 3) if wanted else None,
+            "missed_by_scrape": [x["listing_id"] for x in wanted if not x["in_scrape"]],
+            "rows": seen}  # fmt: skip
+
+
+def score_run(run_dir: str | Path, config: dict[str, Any]) -> dict[str, Any]:
+    """One run against its labels; writes labels_<person>.csv, coverage.csv (no links),
+    score.json and score.md into the run's folder and returns the score."""
+    out = Path(run_dir)
+    run = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    listings = [json.loads(x) for x in (out / "listings.jsonl").read_text().splitlines()]
+    listings = [r for r in listings if r.get("search", 1) == 1]  # the labelled search
+    labels = read_labels(run["run"], config)
+    truth, disputed = consensus(labels)
+    real = [r for r in listings if r.get("step") != "not a real listing"]
+    search = run["searches"][0] if run["searches"] else {}
+    card = (search.get("query") or {}).get("card_name") or ""
+    ranked = sorted((r for r in listings if r.get("rank")), key=lambda r: r["rank"])
+    named = [r["listing_id"] for r in ranked if r.get("named_in_reply")]
+    acceptable = [lid for lid, t in truth.items() if t.get("acceptable") == "yes"]
+    naming = [r for r in real if names_card(r.get("raw_title") or "", card)]
+    cheapest = min(naming, key=lambda r: r.get("price") or 1e12, default=None)
+    first_one = min(naming, key=lambda r: r["position"], default=None)
+    by_id = {r["listing_id"]: r for r in listings}
+    system = picks_verdict(named, truth)
+    system.update(
+        nothing_fits=not ranked,
+        nothing_fits_right=(not acceptable) if not ranked else None,
+        missed_acceptable=[{"listing_id": i, "step": by_id.get(i, {}).get("step"),
+                            "why": by_id.get(i, {}).get("why")}
+                           for i in acceptable if i not in named],
+    )  # fmt: skip
+    url_to_id: dict[str, str] = {}
+    folder = repo_path(config["live_eval"]["labels_dir"])
+    for person in labels:
+        with open(folder / f"{run['run']}_{person}.csv", newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r.get("link"):
+                    url_to_id[r["link"].strip()] = r["listing_id"]
+    cov = coverage(run["run"], config, {r["listing_id"] for r in listings}, url_to_id)
+    result = {
+        "run": run["run"], "request": run["request"], "model": run["settings"]["model"],
+        "labelled_by": list(labels), "labelled": len(truth), "real_listings": len(real),
+        "acceptable_listings": len(acceptable), "agreement": agreement(labels),
+        "disputed": disputed, "system": system,
+        "baselines": {"cheapest_naming_the_card": picks_verdict(
+                          [cheapest["listing_id"]] if cheapest else [], truth),
+                      "first_result_naming_the_card": picks_verdict(
+                          [first_one["listing_id"]] if first_one else [], truth)},
+        "identification": id_accuracy(real, truth),
+        "wrong_drops": [{"listing_id": r["listing_id"], "step": r["step"], "why": r.get("why")}
+                        for r in real if r.get("step") in ("title check", "out of scope")
+                        and truth.get(r["listing_id"], {}).get("right_card") == "yes"],
+        "coverage": {k: v for k, v in (cov or {}).items() if k != "rows"} or None,
+        "time_s": run["totals"]["seconds"], "llm_cost_usd": run["totals"]["llm_cost_usd"],
+        "apify_cost_usd": run["totals"]["apify_cost_usd"],
+    }  # fmt: skip
+    if run.get("voice"):  # a spoken test: hearing, understanding, the changes, the waits
+        from src.eval_spoken import score_voice
+
+        result["voice"] = score_voice(out, run, config)
+    for person, rows in labels.items():  # the labels, without the links
+        write_csv(out / f"labels_{person}.csv", [{"listing_id": k, **v} for k, v in rows.items()],
+                  ["listing_id", *JUDGED])  # fmt: skip
+    if cov:
+        write_csv(out / "coverage.csv", cov["rows"],
+                  ["person", "rank_on_page", "listing_id", "right_card", "in_scrape"])  # fmt: skip
+    (out / "score.json").write_text(json.dumps(jsonable(result), indent=1), encoding="utf-8")
+    (out / "score.md").write_text(score_markdown([result]), encoding="utf-8")
+    return result
+
+
+def yes_share(values: list[bool | None]) -> str:
+    vals = [v for v in values if v is not None]
+    return f"{sum(vals)}/{len(vals)}" if vals else "-"
+
+
+def score_markdown(scores: list[dict[str, Any]]) -> str:
+    """The scores as a table, one row per run, and what the people disagreed on."""
+    head = ("| Run | Labelled by | Acceptable listings | System: top pick acceptable | "
+            "Any of its picks acceptable | Scam among its picks | Wrong card among its picks | "
+            "Cheapest naming the card acceptable | First result acceptable | Coverage |")  # fmt: skip
+    lines = [head, "|---|---|---|---|---|---|---|---|---|---|"]
+    for s in scores:
+        sy, b = s["system"], s["baselines"]
+        cov = (s.get("coverage") or {}).get("coverage")
+        lines.append(" | ".join([
+            f"| {s['run']}", ", ".join(s["labelled_by"]) or "-", str(s["acceptable_listings"]),
+            yes_share([sy["top1_acceptable"]]), yes_share([sy["any_acceptable"]]),
+            yes_share([sy["scam_among_picks"]]), yes_share([sy["wrong_card_among_picks"]]),
+            yes_share([b["cheapest_naming_the_card"]["top1_acceptable"]]),
+            yes_share([b["first_result_naming_the_card"]["top1_acceptable"]]),
+            "-" if cov is None else f"{cov:.0%} |"]))  # fmt: skip
+    if len(scores) > 1:
+        sy = [s["system"] for s in scores]
+        lines.append(" | ".join([
+            "| **All runs**", "", str(sum(s["acceptable_listings"] for s in scores)),
+            yes_share([x["top1_acceptable"] for x in sy]),
+            yes_share([x["any_acceptable"] for x in sy]),
+            yes_share([x["scam_among_picks"] for x in sy]),
+            yes_share([x["wrong_card_among_picks"] for x in sy]),
+            yes_share([s["baselines"]["cheapest_naming_the_card"]["top1_acceptable"]
+                       for s in scores]),
+            yes_share([s["baselines"]["first_result_naming_the_card"]["top1_acceptable"]
+                       for s in scores]), " |"]))  # fmt: skip
+    for s in scores:
+        if s["disputed"]:
+            lines += ["", f"**{s['run']}: disagreements to talk over**", ""]
+            lines += [f"- {d['listing_id']} · {d['question']}: " +
+                      ", ".join(f"{k} {v}" for k, v in d.items()
+                                if k not in ("listing_id", "question")) for d in s["disputed"]]  # fmt: skip
+    if any(s.get("voice") for s in scores):
+        from src.eval_spoken import voice_markdown
+
+        lines += ["", voice_markdown(scores).rstrip("\n")]
+    return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m src.eval_live", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("plan", help="the requests and what running them live would cost")
+    p_ = sub.add_parser("plan", help="the requests and what running them live would cost")
     r = sub.add_parser("run", help="run the requests and keep everything")
-    r.add_argument("--only", help="request ids, comma-separated (default: all)")
+    for a in (p_, r):
+        a.add_argument("--only", help="request ids, comma-separated (default: all)")
+        a.add_argument("--limit", type=int, help="listings per search (default: config)")
     r.add_argument("--replay", help="a saved raw scrape (data/raw/*.json): no Apify charge")
     r.add_argument("--offline", action="store_true", help="rule-based stand-ins, no LLM calls")
     r.add_argument("--yes", action="store_true", help="spend Apify credit (live runs only)")
+    sc = sub.add_parser("score", help="runs against the people's labels")
+    sc.add_argument("runs", nargs="+", help="run folders under eval/results/live")
     args = ap.parse_args(argv)
 
     cfg = load_config()
-    reqs = load_requests(cfg, args.only.split(",") if getattr(args, "only", None) else None)
-    p = plan(cfg, reqs)
+    if args.cmd == "score":
+        scores = [score_run(d, cfg) for d in args.runs]
+        text = score_markdown(scores)
+        if len(scores) > 1:
+            (repo_path(cfg["live_eval"]["results_dir"]) / "scores.md").write_text(text)
+        print(text)
+        return 0
+    reqs = load_requests(cfg, args.only.split(",") if args.only else None)
+    p = plan(cfg, reqs, limit=args.limit)
     if args.cmd == "plan" or (not args.replay and not args.yes):
         print(json.dumps(p, indent=1))
         if args.cmd == "run":
@@ -550,12 +1025,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     for req in reqs:
         if not args.replay:
-            left = (apify_balance() or {}).get("left_usd")
-            if left is not None and left < float(cfg["merchant"]["live_max_charge_usd"]):
-                print(f"Stopping: ${left:.2f} of Apify credit left, less than one search's cap.")
+            lefts = [a["left_usd"] for a in apify_accounts(cfg)]
+            if lefts and all(x is not None and x < p["per_search_usd"] for x in lefts):
+                print(f"Stopping: no Apify account has ${p['per_search_usd']:.2f} left for a "
+                      f"search (left: {', '.join(f'${x:.2f}' for x in lefts)}).")  # fmt: skip
                 return 1
         llm = make_llm(cfg, "offline") if args.offline else None
-        out = run_request(req, cfg, replay=args.replay, llm=llm)
+        out = run_request(req, cfg, replay=args.replay, llm=llm, limit=args.limit)
         run = json.loads((out / "run.json").read_text(encoding="utf-8"))
         t = run["totals"]
         print(f"{req['id']}: {run['outcome']} · {t['seconds']} s · {t['llm_calls']} LLM calls · "

@@ -50,26 +50,65 @@ def run_record(run: Any) -> dict[str, Any]:
     return out
 
 
-class MarketplaceScraper:
-    """Runs the Apify Facebook Marketplace actor. Pass `client` to use a fake in tests.
-    `last_run` describes the last search: the Apify run (id, charged events, usage), the
-    search, how many items came back and the file they were saved to."""
+def apify_tokens(config: dict[str, Any]) -> list[str]:
+    """The Apify tokens in the order they're used (`scrape.token_envs`), each once."""
+    out: list[str] = []
+    for name in config["scrape"].get("token_envs") or ["APIFY_API_TOKEN", "APIFY_TOKEN"]:
+        token = env(name)
+        if token and token not in out:
+            out.append(token)
+    return out
 
-    def __init__(self, config: dict[str, Any], client=None):
+
+def apify_balance(client: Any) -> dict[str, float] | None:
+    """An Apify account's usage and limit this month in USD; None if Apify can't say."""
+    try:
+        lim = client.user().limits()
+        used, cap = float(lim.current.monthly_usage_usd), float(lim.limits.max_monthly_usage_usd)
+        return {"used_usd": round(used, 4), "limit_usd": cap, "left_usd": round(cap - used, 4)}
+    except Exception:  # noqa: BLE001 - the balance only picks the account, it never stops a search
+        return None
+
+
+def search_cost(config: dict[str, Any], limit: int, max_charge_usd: float) -> float:
+    """What a search of `limit` listings costs on Apify (`scrape.apify_event_prices_usd` per
+    listing), at most the run's cap."""
+    per = sum(float(v) for v in (config["scrape"].get("apify_event_prices_usd") or {}).values())
+    return min(float(max_charge_usd), limit * per) if per else float(max_charge_usd)
+
+
+OUT_OF_CREDIT = ("usage limit", "hard limit", "monthly usage", "credit", "insufficient",
+                 "payment required", "platform-feature-disabled", "exceeded", "402")  # fmt: skip
+
+
+class MarketplaceScraper:
+    """Runs the Apify Facebook Marketplace actor. With several Apify keys
+    (`scrape.token_envs`), a search runs on the first account with enough of this month's
+    credit left, and moves to the next if Apify refuses it for credit. Pass `client` (or
+    `clients`) to use fakes in tests. `last_run` describes the last search: the account, the
+    Apify run (id, charged events, usage), the search, how many items came back and the file
+    they were saved to."""
+
+    def __init__(self, config: dict[str, Any], client=None, clients=None):
         self.cfg = config
-        self._client = client
+        self._clients = [client] if client is not None else clients
         self.last_run: dict[str, Any] = {}
 
     @property
-    def client(self):
-        if self._client is None:
-            token = env("APIFY_API_TOKEN", "APIFY_TOKEN")
-            if not token:
+    def clients(self) -> list[Any]:
+        """One Apify client per account, in the order they're used."""
+        if self._clients is None:
+            tokens = apify_tokens(self.cfg)
+            if not tokens:
                 raise SourceError("APIFY_API_TOKEN is missing. Add it to .env (see .env.example).")
             from apify_client import ApifyClient
 
-            self._client = ApifyClient(token)
-        return self._client
+            self._clients = [ApifyClient(t) for t in tokens]
+        return self._clients
+
+    @property
+    def client(self):
+        return self.clients[0]
 
     def search(
         self,
@@ -88,25 +127,37 @@ class MarketplaceScraper:
             "resultsLimit": limit,
             "includeListingDetails": details,
         }
-        try:
-            run = self.client.actor(s["actor"]).call(
-                run_input=run_input, max_total_charge_usd=Decimal(str(max_charge_usd))
+        need = search_cost(self.cfg, limit, max_charge_usd)
+        skipped: list[str] = []
+        for n, client in enumerate(self.clients, 1):
+            left = (apify_balance(client) or {}).get("left_usd")
+            if left is not None and left < need:
+                skipped.append(f"account {n} has ${left:.2f} left, the search needs ${need:.2f}")
+                continue
+            try:
+                run = client.actor(s["actor"]).call(
+                    run_input=run_input, max_total_charge_usd=Decimal(str(max_charge_usd))
+                )
+            except Exception as e:
+                if n < len(self.clients) and any(w in str(e).lower() for w in OUT_OF_CREDIT):
+                    skipped.append(f"account {n}: {e}")
+                    continue
+                raise SourceError(f"Apify run failed: {e}") from e
+            if run is None:
+                raise SourceError("Apify run did not start. Check the token and credit.")
+            # apify-client 3.x returns a Run object; older versions returned a dict.
+            dataset_id = (
+                run["defaultDatasetId"] if isinstance(run, dict) else run.default_dataset_id
             )
-        except SourceError:
-            raise
-        except Exception as e:
-            raise SourceError(f"Apify run failed: {e}") from e
-        if run is None:
-            raise SourceError("Apify run did not start. Check the token and credit in the console.")
-        # apify-client 3.x returns a Run object; older versions returned a dict.
-        dataset_id = run["defaultDatasetId"] if isinstance(run, dict) else run.default_dataset_id
-        items = list(self.client.dataset(dataset_id).iterate_items())
-        self.last_run = {"source": "apify", "actor": s["actor"], "city": city or s["city"],
-                         "terms": terms, "limit": limit, "details": details, "items": len(items),
-                         **run_record(run)}  # fmt: skip
-        if save_as:
-            self.last_run["file"] = str(save_raw(self.cfg, items, save_as))
-        return items
+            items = list(client.dataset(dataset_id).iterate_items())
+            self.last_run = {"source": "apify", "account": n, "account_left_before_usd": left,
+                             "skipped": skipped, "actor": s["actor"], "city": city or s["city"],
+                             "terms": terms, "limit": limit, "details": details,
+                             "items": len(items), **run_record(run)}  # fmt: skip
+            if save_as:
+                self.last_run["file"] = str(save_raw(self.cfg, items, save_as))
+            return items
+        raise SourceError("No Apify account has the credit for this search: " + "; ".join(skipped))
 
 
 class ReplayScraper:

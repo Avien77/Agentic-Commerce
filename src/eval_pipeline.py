@@ -35,7 +35,7 @@ from src.pipeline import PriceBook, anon_id, anonymize, first, identify_listings
 from src.schemas import CardListing
 
 LABEL_COLUMNS = ["source_id", "in_scope", "out_reason", "card_name", "set_code", "number",
-                 "variant", "condition", "note", "title", "description"]  # fmt: skip
+                 "variant", "condition", "note", "title", "description", "link"]  # fmt: skip
 FIELDS = ["card_name", "set_code", "number", "variant", "condition"]
 
 
@@ -80,7 +80,8 @@ def label_sheet(
     items: list[dict], out: Path, config: dict[str, Any], kept: list[CardListing] | None = None
 ) -> Path:
     """The hand-check sheet: one row per real listing, pre-filled from `kept` (what the
-    pipeline identified); a listing it dropped starts as out of scope."""
+    pipeline identified); a listing it dropped starts as out of scope. It has the listing
+    links, so keep it in data/raw (gitignored)."""
     by_anon = {x.listing_id: x for x in (kept or [])}
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="", encoding="utf-8") as f:
@@ -97,6 +98,7 @@ def label_sheet(
                 "out_reason": "" if x else "dropped by the pipeline: check",
                 **({f: getattr(x, f) for f in FIELDS} if x else {}),
                 "title": row["raw_title"], "description": row["raw_description"][:300],
+                "link": first(item, "itemUrl", "listingUrl", "url") or "",
             })  # fmt: skip
     return out
 

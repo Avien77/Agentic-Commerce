@@ -58,7 +58,7 @@ def test_each_request_picks_from_its_own_fresh_listings(make_live, live_cfg, llm
         "Base Set Charizard under $400", on_task=lambda n, p, _info: events.append((n, p))
     )
     assert scraper.calls == 1 and scraper.terms == ["pokemon charizard base set"]
-    assert scraper.limit == live_cfg["merchant"]["live_limit"] == 100
+    assert scraper.limit == live_cfg["merchant"]["live_limit"] == 65
     assert scraper.cap == live_cfg["merchant"]["live_max_charge_usd"]
     live = state["live_search"]
     assert live["scraped"] == 28 and live["kept"] > 0
@@ -81,6 +81,25 @@ def test_the_same_search_again_is_not_scraped_again(make_live, live_cfg, llm):
     chat.send("Base Set Charizard under $400")
     _, state = chat.send("Base Set Charizard under $350")
     assert scraper.calls == 1 and state["live_search"]["scraped"] == 28
+
+
+def test_the_relaxed_retry_keeps_its_fresh_search_summary(live_cfg, llm, data):
+    """A retry with relaxed filters reuses the turn's scrape: the turn still scraped (and paid),
+    so the summary stays the fresh search's, not "reused"."""
+    from src.agents.merchant import make_searching_node
+    from src.schemas import ParsedQuery
+
+    scraper = CountingReplay(RAW_FILE)
+    node = make_searching_node(data, live_cfg, live=True, llm=llm, scraper=scraper,
+                               pricebook=PriceBook(live_cfg, {}, client=FakeTCGdex()))  # fmt: skip
+    q = ParsedQuery(card_name="Charizard", set_code="Base Set", budget=400)
+    first = node({"parsed_query": q, "search_retry_count": 0})
+    assert not first["live_search"].get("reused")
+    retry = node({"parsed_query": q, "search_retry_count": 0, "current_state": "EVALUATING",
+                  "live_search": first["live_search"]})  # fmt: skip
+    assert "live_search" not in retry and retry["relaxed_filters"] and scraper.calls == 1
+    again = node({"parsed_query": q, "search_retry_count": 0})  # a later turn: reused
+    assert again["live_search"]["reused"] and scraper.calls == 1
 
 
 def test_replay_scraper_returns_the_saved_items_up_to_the_limit():

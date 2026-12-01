@@ -160,7 +160,7 @@ def test_gemini_transcription_follows_llm_via(cfg, monkeypatch):
     """With llm.via: vertex the speech fallback runs on Vertex AI too, on the Cloud credit."""
     clients = []
 
-    def client(vertex=False):
+    def client(vertex=False, project=None, location="global"):
         clients.append(vertex)
         reply = SimpleNamespace(text="Mew ex under $30")
         return SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: reply))

@@ -112,10 +112,19 @@ def llm_via(cfg: dict[str, Any]) -> str:
     return via
 
 
-def gemini_client(vertex: bool = False):
+def vertex_place(cfg: dict[str, Any]) -> tuple[str | None, str]:
+    """The Google Cloud project and location Vertex AI calls go to: env GOOGLE_CLOUD_PROJECT
+    and GOOGLE_CLOUD_LOCATION, else config `vertex` (location default "global")."""
+    v = cfg.get("vertex") or {}
+    project = env("GOOGLE_CLOUD_PROJECT") or v.get("project")
+    return project, env("GOOGLE_CLOUD_LOCATION") or v.get("location") or "global"
+
+
+def gemini_client(vertex: bool = False, project: str | None = None, location: str = "global"):
     """A google-genai client. AI Studio: GEMINI_API_KEY. Vertex AI: VERTEX_API_KEY (a Google
     Cloud API key bound to a service account), or without one the gcloud login (application
-    default credentials) for GOOGLE_CLOUD_PROJECT, at GOOGLE_CLOUD_LOCATION (default global)."""
+    default credentials). With a `project` the calls go to that project's `location`: the
+    Gemini 4 models are only on the global endpoint, and a key alone lands in us-central1."""
     from google import genai
 
     if not vertex:
@@ -124,15 +133,14 @@ def gemini_client(vertex: bool = False):
             raise LLMError("GEMINI_API_KEY is missing. Add it to .env (see .env.example).")
         return genai.Client(api_key=key)
     key = env("VERTEX_API_KEY")
+    where = {"project": project, "location": location} if project else {}
     if key:
-        return genai.Client(vertexai=True, api_key=key)
-    project = env("GOOGLE_CLOUD_PROJECT")
+        return genai.Client(vertexai=True, api_key=key, **where)
     if project:
-        location = env("GOOGLE_CLOUD_LOCATION") or "global"
-        return genai.Client(vertexai=True, project=project, location=location)
+        return genai.Client(vertexai=True, **where)
     raise LLMError(
-        "VERTEX_API_KEY is missing. Add it to .env (see .env.example), or set "
-        "GOOGLE_CLOUD_PROJECT and run `gcloud auth application-default login`."
+        "VERTEX_API_KEY is missing. Add it to .env (see .env.example), or set vertex.project "
+        "in config.yaml and run `gcloud auth application-default login`."
     )
 
 
@@ -217,6 +225,8 @@ class LLM:
     fallback: LLM | None = None  # used once the quota for `model` runs out
     route: dict[str, Any] | None = None  # OpenRouter provider routing (see `route_for`)
     vertex: bool = False  # a Gemini model on Vertex AI instead of AI Studio (`llm.via: vertex`)
+    vertex_project: str | None = None  # where Vertex AI calls go (config `vertex`)
+    vertex_location: str = "global"
     # called after every call, cached and offline ones too: on_call(log, system, prompt, answer);
     # the live evaluation keeps each call this way (src/eval_live.py)
     on_call: Callable[[CallLog, str, str, Any], None] | None = None
@@ -352,7 +362,7 @@ class LLM:
         from google.genai import types
 
         if self._client is None:
-            self._client = gemini_client(self.vertex)
+            self._client = gemini_client(self.vertex, self.vertex_project, self.vertex_location)
         cfg: dict[str, Any] = {"system_instruction": system, "temperature": self.temperature}
         if self.thinking_level:
             cfg["thinking_config"] = types.ThinkingConfig(
@@ -467,6 +477,7 @@ def make_llm(cfg: dict[str, Any], model_key: str | None = None, repeat: int = 0)
     key = model_key or os.getenv("AGENTIC_LLM") or cfg["llm"]["active"]
     settings = cfg["llm"]
     via = llm_via(cfg)
+    project, location = vertex_place(cfg)
 
     def build(k: str) -> LLM:
         model = cfg["models"][k]
@@ -481,6 +492,8 @@ def make_llm(cfg: dict[str, Any], model_key: str | None = None, repeat: int = 0)
             thinking_level=settings.get("thinking_level"),
             route=route_for(cfg, model),
             vertex=via == "vertex" and provider_for(model) == "gemini",
+            vertex_project=project,
+            vertex_location=location,
         )
 
     llm = build(key)

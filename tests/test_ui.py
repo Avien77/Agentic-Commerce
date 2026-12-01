@@ -128,6 +128,53 @@ def test_a_live_search_links_each_listing_and_shows_the_funnel(ui_cfg, llm, data
     assert "facebook.com" not in saved  # the links stay in memory (Section 14)
 
 
+def test_recording_keeps_each_chat_from_the_page_as_a_run(ui_cfg, llm, data, memory, tmp_path):
+    """With --record each chat on the page, until New chat, is one live-evaluation run: its
+    messages (the read-back and the yes too), its LLM calls, its listings and the label sheets
+    of its first search. A later search of the same card reuses the scrape and costs nothing.
+    New chat saves the chat and starts a new buyer; the page starts over."""
+    import json
+
+    from src.agents.merchant import make_searching_node
+    from src.eval_live import LiveRecorder, eval_config
+    from src.pipeline import PriceBook
+
+    ui_cfg["dialogue"]["confirm"] = True
+    ui_cfg["merchant"]["live_listings"] = str(tmp_path / "live_listings.json")
+    ui_cfg["live_eval"]["labels_dir"] = str(tmp_path / "labels")
+    for key in ("prices", "tcgdex_sets"):
+        ui_cfg["data"][key] = str(tmp_path / f"{key}.json")
+    cfg = eval_config(ui_cfg, replay=RAW_FILE)
+    scraper = LinkedReplay(RAW_FILE)
+    node = make_searching_node(data, cfg, live=True, llm=llm, scraper=scraper,
+                               pricebook=PriceBook(cfg, {}, client=FakeTCGdex()))  # fmt: skip
+    app = build_graph(cfg, memory=memory, llm=llm, data=data, searching_node=node)
+    rec = LiveRecorder(cfg, llm, data, via="web page", replay=RAW_FILE, out_root=tmp_path / "runs")
+    board = LiveBoard(cfg, data, FakeDetails(), today=TODAY)
+    chat = BrowserChat(ChatSession(app, "rec", cfg, llm=llm), board, recorder=rec)
+    for text in ["Base Set Charizard under $400", "yes", "What about under $350?", "yes"]:
+        chat.turn(text)
+    assert not (tmp_path / "runs").exists()  # nothing is saved until New chat
+    assert chat.new_chat() == (True, "ok")
+    runs = list((tmp_path / "runs").glob("*_web page_charizard_base_set"))
+    assert len(runs) == 1 and scraper.calls == 1  # two searches, one scrape
+    run = json.loads((runs[0] / "run.json").read_text())
+    assert run["via"] == "web page" and run["request"]["registered"] is False
+    chat_lines = [json.loads(x) for x in (runs[0] / "chat.jsonl").read_text().splitlines()]
+    assert [m["role"] for m in chat_lines] == ["buyer", "assistant"] * 4
+    assert chat_lines[2]["text"] == "yes" and chat_lines[3]["state"] == "DONE"
+    assert (runs[0] / "llm_calls.jsonl").read_text() and (runs[0] / "listings.csv").exists()
+    first, second = run["searches"]
+    assert Path(first["label_sheets"]["gaurav"]).exists() and second["label_sheets"] is None
+    assert second["reused_scrape"] and second["apify_cost"]["usd"] == 0.0
+    assert second["query"]["budget"] == 350 and second["query"]["card_name"] == "Charizard"
+    assert chat.chat.session_id == "rec-2" and chat.chat.turns <= 1  # a new buyer
+    kinds = [e["kind"] for e in board.since(0)]
+    assert "reset" in kinds and "chat" not in kinds[kinds.index("reset") :]  # starts over
+    chat.new_chat()  # nothing said in it: nothing saved
+    assert len([d for d in (tmp_path / "runs").iterdir() if d.is_dir()]) == 1
+
+
 def test_card_details_are_fetched_once_and_never_offline(ui_cfg):
     class Client(FakeTCGdex):
         def card(self, set_id, number):
